@@ -16,4 +16,4 @@ First release of Sparkle, a Buzz plugin for Antigravity.
 
 The public [Sparkle repository](https://github.com/panosdigital/sparkle-buzz-plugin) has the `v0.1.0` release tag. The declared process, file, and MCP grants make this a high-tier entry under the [Buzz directory audit rules](https://github.com/block/buzz-plugins/blob/main/SPEC.md#audit).
 
-See the [verification instructions](README.md#verify) for local checks.
+See the [verification instructions](README.md#development-and-verification) for local checks.
