@@ -1,0 +1,32 @@
+tagline: Buzz plugin for Antigravity
+description: |
+  Sparkle runs agents in Buzz Desktop using your local Antigravity CLI. It
+  connects Antigravity to Buzz tools and supports exact grants in Default
+  and Accept edits modes for HTTP(S) MCP servers with a literal URL and optional
+  static headers.
+  Stdio, explicit OAuth settings and filtered servers use Antigravity’s own
+  discovery and permissions. An exact grant can attach a bare URL under a new
+  name. Automatic OAuth credential reuse under that name is unverified.
+
+  Choose any model your local Antigravity CLI offers over ACP and a thinking
+  level when available. Continue conversations by thread or channel and view
+  replies and tool activity. Buzz reviews process, file, and MCP access at
+  installation. The workspace sets the starting directory.
+  Antigravity runs with the desktop user's OS access and its own tool policy.
+
+  This is a draft listing. Public access to the repository and support links is pending.
+category: agents
+tags: [antigravity, models, mcp, agent-harness]
+setup:
+  - title: Set up Antigravity CLI
+    detail: Make agy available on Buzz Desktop's PATH. Configure Antigravity authentication for the models you want to use.
+  - title: Install Sparkle
+    detail: Enter the Sparkle GitHub repository under Manage plugins → Add. Choose Find and review the process, file, and MCP grants before installing.
+  - title: Create an agent
+    detail: Choose Sparkle as the agent type, pick from the models Antigravity offers over ACP, set a workspace and instructions, and mention the agent in a test thread.
+  - title: Try an MCP read
+    detail: Configure a server and its tool permissions in Antigravity CLI. Ask the agent to use an allowed read tool and check the result in Buzz.
+# Prospective URLs for the public listing.
+links:
+  docs: https://github.com/panosdigital/sparkle-buzz-plugin#install-from-git
+  support: https://github.com/panosdigital/sparkle-buzz-plugin/issues

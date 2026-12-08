@@ -1,0 +1,13 @@
+{
+  "name": "sparkle-buzz-plugin",
+  "version": "0.1.0",
+  "author": "panosdigital",
+  "description": "Buzz plugin for Antigravity.",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "check": "node --check plugin.js",
+    "smoke": "node scripts/smoke.mjs"
+  }
+}

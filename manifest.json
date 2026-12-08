@@ -1,0 +1,17 @@
+{
+  "id": "digital.panos.sparkle-buzz-plugin",
+  "name": "Sparkle",
+  "apiVersion": 1,
+  "description": "Buzz plugin for Antigravity. Use models your local Antigravity CLI offers over ACP and connect to its configured MCP servers.",
+  "discovery": {
+    "category": "agents",
+    "tags": ["antigravity", "models", "mcp", "agent-harness"]
+  },
+  "host": {
+    "files": true,
+    "mcp": true,
+    "processes": [
+      { "id": "agy", "program": "agy", "args": ["acp", "--process-per-session"] }
+    ]
+  }
+}

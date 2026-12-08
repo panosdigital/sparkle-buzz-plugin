@@ -1,0 +1,1129 @@
+[
+  {
+    "name": "buzz_help",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "agent_types",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "agent_create",
+    "inputSchema": {
+      "type": "object",
+      "required": ["type","name"],
+      "additionalProperties": false,
+      "properties": {
+        "type": {"type":"string"},
+        "name": {"type":"string"},
+        "instructions": {"type":"string"},
+        "picture": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "agent_update",
+    "inputSchema": {
+      "type": "object",
+      "required": ["agent"],
+      "additionalProperties": false,
+      "properties": {
+        "agent": {"type":"string"},
+        "name": {"type":"string"},
+        "type": {"type":"string"},
+        "instructions": {"type":"string"},
+        "picture": {"type":"string"},
+        "model": {"type":"string"},
+        "effort": {"type":"string"},
+        "scope": {"type":"string","enum":["thread","channel","community"]},
+        "workspace": {"type":"string"},
+        "voice": {"type":"string"},
+        "apps": {"type":"boolean"},
+        "compactAt": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "agent_read",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "agent": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "team_read",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "team": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "team_update",
+    "inputSchema": {
+      "type": "object",
+      "required": ["team"],
+      "additionalProperties": false,
+      "properties": {
+        "team": {"type":"string"},
+        "name": {"type":"string"},
+        "instructions": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "send",
+    "inputSchema": {
+      "type": "object",
+      "required": ["audience"],
+      "additionalProperties": false,
+      "properties": {
+        "text": {"type":"string"},
+        "path": {"type":"string"},
+        "channel": {"type":"string"},
+        "reply": {"type":"string"},
+        "files": {"type":"array","items":{"type":"string"}},
+        "mentions": {"type":"array","items":{"type":"string"}},
+        "audience": {"type":"string","enum":["everyone","agents"]},
+        "request": {"type":"string"},
+        "final": {"type":"boolean"}
+      }
+    }
+  },
+  {
+    "name": "reply_in_subthread",
+    "inputSchema": {
+      "type": "object",
+      "required": ["parent","audience"],
+      "additionalProperties": false,
+      "properties": {
+        "parent": {"type":"string"},
+        "text": {"type":"string"},
+        "path": {"type":"string"},
+        "files": {"type":"array","items":{"type":"string"}},
+        "mentions": {"type":"array","items":{"type":"string"}},
+        "audience": {"type":"string","enum":["everyone","agents"]},
+        "request": {"type":"string"},
+        "final": {"type":"boolean"}
+      }
+    }
+  },
+  {
+    "name": "self_handoff",
+    "inputSchema": {
+      "type": "object",
+      "required": ["channel","text"],
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "thread": {"type":"string"},
+        "text": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "edit",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","text"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "text": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "delete",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "react",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","emoji"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "emoji": {"type":"string"},
+        "off": {"type":"boolean"}
+      }
+    }
+  },
+  {
+    "name": "read",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "thread": {"type":"string"},
+        "message_url": {"type":"string"},
+        "author": {"type":"string"},
+        "since": {"type":"integer"},
+        "before": {"type":"integer"},
+        "before_id": {"type":"string"},
+        "limit": {"type":"integer"}
+      }
+    }
+  },
+  {
+    "name": "search",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "q": {"type":"string"},
+        "from": {"type":"string"},
+        "in": {"type":"string"},
+        "after": {"type":"string"},
+        "before": {"type":"string"},
+        "sort": {"type":"string","enum":["relevance","newest"]},
+        "limit": {"type":"integer"},
+        "page": {"type":"integer"}
+      }
+    }
+  },
+  {
+    "name": "channel_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "q": {"type":"string"},
+        "all": {"type":"boolean"},
+        "types": {"type":"array","items":{"type":"string","enum":["stream","forum","dm","workflow","system"]},"minItems":1,"uniqueItems":true}
+      }
+    }
+  },
+  {
+    "name": "channel_get",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "solo_workspace_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "channel_create",
+    "inputSchema": {
+      "type": "object",
+      "required": ["name","visibility"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type":"string"},
+        "visibility": {"type":"string","enum":["open","private"]},
+        "about": {"type":"string"},
+        "type": {"type":"string","enum":["stream","forum","system"]},
+        "ttl": {"type":"integer"},
+        "join_role": {"type":"string","enum":["member","guest"]},
+        "template": {"type":"string"},
+        "solo": {"type":"boolean"},
+        "members": {"type":"array","items":{"type":"string"}},
+        "workspace": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_update",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "name": {"type":"string"},
+        "about": {"type":"string"},
+        "visibility": {"type":"string","enum":["open","private"]},
+        "ttl": {"type":"integer"},
+        "join_role": {"type":"string","enum":["member","guest"]},
+        "topic": {"type":"string"},
+        "purpose": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_join",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_leave",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_archive",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_unarchive",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "channel_delete",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "member_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "limit": {"type":"integer"},
+        "offset": {"type":"integer"}
+      }
+    }
+  },
+  {
+    "name": "member_add",
+    "inputSchema": {
+      "type": "object",
+      "required": ["pubkeys"],
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "pubkeys": {"type":"array","items":{"type":"string"}},
+        "role": {"type":"string","enum":["owner","admin","member","guest","bot"]}
+      }
+    }
+  },
+  {
+    "name": "member_remove",
+    "inputSchema": {
+      "type": "object",
+      "required": ["pubkeys"],
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "pubkeys": {"type":"array","items":{"type":"string"}}
+      }
+    }
+  },
+  {
+    "name": "users",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ids": {"type":"array","items":{"type":"string"}},
+        "q": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "dm",
+    "inputSchema": {
+      "type": "object",
+      "required": ["to"],
+      "additionalProperties": false,
+      "properties": {
+        "to": {"type":"array","items":{"type":"string"}}
+      }
+    }
+  },
+  {
+    "name": "mem_get",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "slug": {"type":"string"},
+        "q": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "mem_set",
+    "inputSchema": {
+      "type": "object",
+      "required": ["slug"],
+      "additionalProperties": false,
+      "properties": {
+        "slug": {"type":"string"},
+        "text": {"type":"string"},
+        "path": {"type":"string"},
+        "expected": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "mem_rm",
+    "inputSchema": {
+      "type": "object",
+      "required": ["slug","expected"],
+      "additionalProperties": false,
+      "properties": {
+        "slug": {"type":"string"},
+        "expected": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "notes_get",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type":"string"},
+        "author": {"type":"string"},
+        "latest": {"type":"boolean"},
+        "tag": {"type":"string"},
+        "limit": {"type":"integer"}
+      }
+    }
+  },
+  {
+    "name": "notes_set",
+    "inputSchema": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type":"string"},
+        "title": {"type":"string"},
+        "summary": {"type":"string"},
+        "tags": {"type":"array","items":{"type":"string"}},
+        "text": {"type":"string"},
+        "path": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "notes_rm",
+    "inputSchema": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "canvas_get",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "canvas_set",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "content": {"type":"string"},
+        "path": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "canvas_history",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "before": {"type":"integer"},
+        "before_id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "canvas_restore",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "channel": {"type":"string"},
+        "expected": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "media_get",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "repo",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "channel": {"type":"string"},
+        "create": {"type":"string"},
+        "repo": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "tabs",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type":"string","enum":["open","close","rename"]},
+        "thread": {"type":"string"},
+        "name": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "interest_set",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","instructions","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "title": {"type":"string"},
+        "summary": {"type":"string"},
+        "instructions": {"type":"string"},
+        "expected_state": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "interest_show",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "interest_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "search": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "interest_remove",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "expected_state": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "watch_add",
+    "inputSchema": {
+      "type": "object",
+      "required": ["interest","id","type","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "interest": {"type":"string"},
+        "id": {"type":"string"},
+        "type": {"type":"string","enum":["event","timer","source"]},
+        "expected_state": {"type":"string"},
+        "name": {"type":"string"},
+        "enabled": {"type":"boolean"},
+        "provider": {"type":"string"},
+        "config": {"type":"object"},
+        "channel": {"type":"string"},
+        "root": {"type":"string"},
+        "since": {"anyOf":[{"type":"integer"},{"type":"string","enum":["now"]}]},
+        "channels": {"anyOf":[{"type":"string","enum":["all"]},{"type":"array","items":{"type":"string"}}]},
+        "kinds": {"type":"array","items":{"type":"integer"}},
+        "authors": {"type":"array","items":{"type":"string"}},
+        "exclude_authors": {"type":"array","items":{"type":"string"}},
+        "tags": {"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},
+        "is_reply": {"type":"boolean"},
+        "classifier": {"type":"object","properties":{"questions":{"type":"object","additionalProperties":{"type":"object","properties":{"question":{"type":"string"},"true":{"type":"string"},"false":{"type":"string"},"guidance":{"type":"string"},"threshold":{"type":"number"}},"required":["question"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false},
+        "prompt": {"type":"string"},
+        "interval_secs": {"type":"integer"},
+        "max_occurrences": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]},
+        "expires_at": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]}
+      }
+    }
+  },
+  {
+    "name": "watch_update",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"},
+        "expected_state": {"type":"string"},
+        "name": {"type":"string"},
+        "enabled": {"type":"boolean"},
+        "provider": {"type":"string"},
+        "config": {"type":"object"},
+        "channel": {"type":"string"},
+        "root": {"type":"string"},
+        "since": {"anyOf":[{"type":"integer"},{"type":"string","enum":["now"]}]},
+        "channels": {"anyOf":[{"type":"string","enum":["all"]},{"type":"array","items":{"type":"string"}}]},
+        "kinds": {"type":"array","items":{"type":"integer"}},
+        "authors": {"type":"array","items":{"type":"string"}},
+        "exclude_authors": {"type":"array","items":{"type":"string"}},
+        "tags": {"type":"object","additionalProperties":{"type":"array","items":{"type":"string"}}},
+        "is_reply": {"type":"boolean"},
+        "classifier": {"type":"object","properties":{"questions":{"type":"object","additionalProperties":{"type":"object","properties":{"question":{"type":"string"},"true":{"type":"string"},"false":{"type":"string"},"guidance":{"type":"string"},"threshold":{"type":"number"}},"required":["question"],"additionalProperties":false}}},"required":["questions"],"additionalProperties":false},
+        "prompt": {"type":"string"},
+        "interval_secs": {"type":"integer"},
+        "max_occurrences": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]},
+        "expires_at": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]},
+        "clear": {"type":"array","items":{"type":"string","enum":["name","channel","root","authors","exclude_authors","tags","is_reply","classifier"]}}
+      }
+    }
+  },
+  {
+    "name": "watch_enable",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"},
+        "expected_state": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "watch_disable",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"},
+        "expected_state": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "watch_remove",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"},
+        "expected_state": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "watch_rearm",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id","expected_state"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"},
+        "expected_state": {"type":"string"},
+        "at": {"type":"integer"},
+        "prompt": {"type":"string"},
+        "interval_secs": {"type":"integer"},
+        "max_occurrences": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]},
+        "expires_at": {"anyOf":[{"type":"integer"},{"type":"string","enum":["unbounded"]}]}
+      }
+    }
+  },
+  {
+    "name": "watch_show",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"},
+        "interest": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "watch_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "interest": {"type":"string"},
+        "type": {"type":"string","enum":["event","timer","source"]},
+        "status": {"type":"string","enum":["enabled","disabled","armed","inactive","spent","completed"]},
+        "search": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_connections",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_readiness",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_create",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "worker": {"type":"string"},
+        "title": {"type":"string","maxLength":120},
+        "retry": {"type":"object"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_send",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "solo": {"type":"string"},
+        "worker_epoch": {"type":"integer"},
+        "text": {"type":"string","maxLength":16000},
+        "retry": {"type":"object"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_read",
+    "inputSchema": {
+      "type": "object",
+      "required": ["solo"],
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "solo": {"type":"string"},
+        "limit": {"type":"integer","minimum":1,"maximum":50},
+        "after": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_stop",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "solo": {"type":"string"},
+        "worker_epoch": {"type":"integer"},
+        "retry": {"type":"object"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_archive",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "solo": {"type":"string"},
+        "retry": {"type":"object"}
+      }
+    }
+  },
+  {
+    "name": "solo_worker_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owner": {"type":"string"},
+        "limit": {"type":"integer","minimum":1,"maximum":50},
+        "archived": {"type":"boolean"},
+        "cursor": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "plugin_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "plugin_discover",
+    "inputSchema": {
+      "type": "object",
+      "required": ["repository"],
+      "additionalProperties": false,
+      "properties": {
+        "repository": {"type":"string"},
+        "reference": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "plugin_disable",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "plugin_request",
+    "inputSchema": {
+      "type": "object",
+      "required": ["action","reason"],
+      "additionalProperties": false,
+      "properties": {
+        "action": {"type":"string","enum":["install","update","enable","remove"]},
+        "id": {"type":"string"},
+        "repository": {"type":"string"},
+        "reference": {"type":"string"},
+        "path": {"type":"string"},
+        "commit": {"type":"string"},
+        "reason": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "plugin_request_status",
+    "inputSchema": {
+      "type": "object",
+      "required": ["requestId"],
+      "additionalProperties": false,
+      "properties": {
+        "requestId": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "settings_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "settings_get",
+    "inputSchema": {
+      "type": "object",
+      "required": ["key"],
+      "additionalProperties": false,
+      "properties": {
+        "key": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "settings_set",
+    "inputSchema": {
+      "type": "object",
+      "required": ["key","value"],
+      "additionalProperties": false,
+      "properties": {
+        "key": {"type":"string"},
+        "value": {"anyOf":[{"type":"string"},{"type":"integer"},{"type":"boolean"}]}
+      }
+    }
+  },
+  {
+    "name": "bestie_get",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "bestie_set",
+    "inputSchema": {
+      "type": "object",
+      "required": ["agent"],
+      "additionalProperties": false,
+      "properties": {
+        "agent": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "bestie_clear",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "apps_contract",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "apps_create",
+    "inputSchema": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": {"type":"string"},
+        "runtime_profile": {"type":"string","enum":["static","fetch-js"]}
+      }
+    }
+  },
+  {
+    "name": "apps_deploy",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app_id","artifact"],
+      "additionalProperties": false,
+      "properties": {
+        "app_id": {"type":"string"},
+        "artifact": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "apps_status",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app_id","version_id"],
+      "additionalProperties": false,
+      "properties": {
+        "app_id": {"type":"string"},
+        "version_id": {"type":"string"},
+        "deployment_id": {"type":"string"},
+        "rollout_id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "apps_list",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "apps_visibility",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app_id","audience"],
+      "additionalProperties": false,
+      "properties": {
+        "app_id": {"type":"string"},
+        "audience": {"type":"string","enum":["workspace","only_you"]}
+      }
+    }
+  },
+  {
+    "name": "apps_community",
+    "inputSchema": {
+      "type": "object",
+      "required": ["app_id","community_id","action"],
+      "additionalProperties": false,
+      "properties": {
+        "app_id": {"type":"string"},
+        "community_id": {"type":"string"},
+        "action": {"type":"string","enum":["grant","revoke"]}
+      }
+    }
+  },
+  {
+    "name": "apps_open",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "attention_sources",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "decisions_ask",
+    "inputSchema": {
+      "type": "object",
+      "required": ["state","questions"],
+      "additionalProperties": false,
+      "properties": {
+        "state": {"anyOf":[{"type":"string"},{"type":"object"},{"type":"array","items":{}}]},
+        "questions": {"type":"object","additionalProperties":{"type":"object","properties":{"type":{"type":"string","enum":["noul","choice","score"]},"instructions":{"anyOf":[{"type":"string"},{"type":"object"},{"type":"array","items":{}}]},"criteria":{"anyOf":[{"type":"object"},{"type":"array","items":{}}]}},"required":["type"],"additionalProperties":false}}
+      }
+    }
+  },
+  {
+    "name": "plugin_authoring_guide",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    }
+  },
+  {
+    "name": "plugin_status",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "plugin_reload",
+    "inputSchema": {
+      "type": "object",
+      "required": ["id"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "github_pr_state",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type":"string"},
+        "fresh": {"type":"boolean"},
+        "details": {"type":"boolean"}
+      }
+    }
+  },
+  {
+    "name": "github_link_pr",
+    "inputSchema": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type":"string"},
+        "unlink": {"type":"boolean"}
+      }
+    }
+  },
+  {
+    "name": "github_watch_pr",
+    "inputSchema": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "properties": {
+        "url": {"type":"string"},
+        "interest": {"type":"string"},
+        "stop": {"type":"boolean"}
+      }
+    }
+  }
+]
