@@ -1478,6 +1478,10 @@ test("Activity can browse saved and active conversations from the profile indepe
   view.close();
 });
 
+function lazyCall(ServerName, ToolName, Arguments) {
+  return { name: "call_mcp_tool", rawInput: { ServerName, ToolName, Arguments } };
+}
+
 test("Activity shows successful Buzz posts live and after reload", { timeout: 5000 }, async (t) => {
   const view = activityView();
   const history = [];
@@ -1516,6 +1520,11 @@ test("Activity shows successful Buzz posts live and after reload", { timeout: 50
   const external = call("external", "mcp_external_send", "Another tool's input");
   remote.update(external);
   complete(external);
+  const errorPost = { ...call("error", "", ""), ...lazyCall(server, "dispatch", {
+    tool: "send", arguments: { text: "Rejected draft" },
+  }) };
+  remote.update(errorPost);
+  complete(errorPost, { rawOutput: { result: { isError: true } } });
 
   const nested = {
     ...call("nested", "call_mcp_tool", ""),
@@ -1524,10 +1533,17 @@ test("Activity shows successful Buzz posts live and after reload", { timeout: 50
   remote.update(nested);
   await remote.call("reply_in_subthread", { text: "Posted in a subthread" });
   complete(nested);
-  const search = buzzCall("search", "search", "Private arguments");
+  const lookup = { ...call("lookup", "", ""), ...lazyCall(server, "lookup", { tool: "send" }) };
+  remote.update(lookup);
+  complete(lookup, { rawOutput: "Private schema" });
+  const search = { ...call("search", "", ""), ...lazyCall(server, "dispatch", {
+    tool: "search", arguments: { query: "Private arguments" },
+  }) };
   remote.update(search);
   complete(search, { rawOutput: { private: "Private results" } });
-  const final = buzzCall("final", "send", "Published final answer");
+  const final = { ...call("final", "", ""), ...lazyCall(server, "dispatch", {
+    tool: "send", arguments: { text: "Published final answer", final: true },
+  }) };
   remote.update(final);
   assert.doesNotMatch(view.text(), /Published final answer/);
   await remote.call("send", { text: "Published final answer", final: true });
@@ -1538,14 +1554,15 @@ test("Activity shows successful Buzz posts live and after reload", { timeout: 50
   function checkActivity(text) {
     assert.match(text, /Posted to Buzz\s+Posted in a subthread/);
     assert.match(text, /Posted to Buzz\s+Published final answer/);
+    assert.match(text, /lookup · Completed/);
     assert.match(text, /search · Completed/);
     assert.match(text, /send · Failed/);
     assert.match(text, /Sparkle output\s+Unpublished model text/);
-    assert.doesNotMatch(text, /Rejected draft|Failed draft|Another tool's input|_dispatch|Private arguments|Private results/);
+    assert.doesNotMatch(text, /Rejected draft|Failed draft|Another tool's input|_dispatch|Private arguments|Private results|Private schema/);
   }
   checkActivity(view.text());
   view.close();
-  assert.deepEqual(steps, ["send", "send", "tool", "tool", "search", "send"]);
+  assert.deepEqual(steps, ["send", "send", "tool", "send", "tool", "tool", "search", "send"]);
   remote.finish();
   await turn.done;
   await new Promise(setImmediate);
@@ -1811,6 +1828,216 @@ test("native Activity maps live ACP frames to immutable turns and focuses Buzz p
   await turn.done;
   view.close();
 });
+
+test("wrapped Activity keeps legacy and linked receipt IDs through live updates and replay", async (t) => {
+  const view = nativeActivityView();
+  const event = promptEvent("a".repeat(64), "Post the updates");
+  const promptText = eventPrompt(event);
+  const history = [textChunk(promptText, "user_message_chunk")];
+  const f = fixture(t, { ...view, history });
+  const turn = await f.start({ trigger: { type: "mention", event }, promptText });
+  const remote = await f.waitForPrompt(0);
+  const props = { agent: turn.agent, conversation: { channelId: "test-channel" } };
+  view.open(sparkleActivity(f), props);
+  const { name } = f.bridges[0];
+  const send = (text) => lazyCall(name, "dispatch", { tool: "send", arguments: { text } });
+  const record = (toolCallId, call, result) => {
+    const frame = { sessionUpdate: "tool_call", toolCallId, ...call };
+    remote.update({ ...frame, status: "in_progress" });
+    remote.update({ sessionUpdate: "tool_call_update", toolCallId, name: call.name, status: "completed", ...result });
+    history.push({ ...frame, status: "completed", ...result });
+  };
+  const ids = ["1", "2", "3", "4"].map((char) => char.repeat(64));
+  const link = (id) => `sent ${id} · buzz://message?channel=test-channel&id=${id}`;
+  record("lookup", lazyCall(name, "lookup", { tool: "send" }), { rawOutput: "private schema" });
+  record("legacy", send("First"), { rawOutput: `sent ${ids[0]}\nwarning: fixture` });
+  record("blocks", send("Second"), { rawOutput: { content: [{ type: "text", text: `sent ${ids[1]}` }] } });
+  record("linked", send("Third"), { rawOutput: link(ids[2]) });
+  record("nested", lazyCall(name, "dispatch", { tool: "reply_in_subthread", arguments: { text: "Fourth" } }), {
+    content: [{ type: "content", content: { type: "text", text: `${link(ids[3])}&thread=${event.id}\r\nwarning: fixture` } }],
+  });
+  record("malformed", send("Unlinked"), { rawOutput: `sent ${ids[0]} · buzz://message?channel=c&id=${ids[1]}` });
+  record("rejected", send("private draft"), { rawOutput: { isError: true }, content: [{ text: link(ids[0]) }] });
+  record("conflict", { ...send("private input"), args: send("changed").rawInput }, { rawOutput: link(ids[0]) });
+  record("changed", send("private draft"), { ...send("private draft"), args: send("changed").rawInput });
+  record("external", lazyCall("records", "dispatch", { tool: "send", arguments: { text: "private external" } }),
+    { content: [{ text: "private result" }] });
+  const check = async () => {
+    const [current] = (await view.panel().read(activitySignal())).turns;
+    assert.equal(current.items[1].title, "lookup");
+    assert.deepEqual(current.triggeringEventIds, [event.id, ...ids]);
+    assert.deepEqual(current.items.filter(({ posted }) => posted).map(({ text, messageId }) => [text, messageId]), [
+      ["First", ids[0]], ["Second", ids[1]], ["Third", ids[2]], ["Fourth", ids[3]], ["Unlinked", undefined],
+    ]);
+    assert.doesNotMatch(JSON.stringify(current), /private|buzz:\/\/message|ServerName|Arguments/);
+  };
+  await check();
+  remote.finish();
+  await turn.done;
+  assert.doesNotMatch(JSON.stringify([...f.storage]), /private|buzz:\/\/message|First|Second|Third|Fourth/);
+  // Replay can omit the receipt even when the live turn included its link.
+  delete history.find(({ toolCallId }) => toolCallId === "linked").rawOutput;
+  view.update(props);
+  await check();
+  view.close();
+});
+
+for (const wrapped of [false, true]) {
+  for (const native of [false, true]) {
+    for (const count of [199, 200]) {
+      test(`${native ? "native" : "fallback"} Activity suppresses a conflicting ${wrapped ? "wrapped" : "eager"} post across ${count} calls`, async (t) => {
+        const view = native ? nativeActivityView() : activityView();
+        const history = [];
+        const f = fixture(t, { ...view, history });
+        const rejected = "b".repeat(64), sent = "d".repeat(64);
+        const first = promptEvent("a".repeat(64), "First request");
+        const second = promptEvent("c".repeat(64), "Second request");
+        const props = { agent: { key: "test-agent" }, conversation: { channelId: "test-channel" } };
+        const check = async (reused) => {
+          if (!native) {
+            assert.doesNotMatch(view.text(), /private draft|changed destination/);
+            if (reused) assert.match(view.text(), /Posted to Buzz\s+New reply/);
+            else assert.doesNotMatch(view.text(), /Posted to Buzz/);
+            return;
+          }
+          const { turns } = await view.panel().read(activitySignal());
+          assert.equal(turns[0].items.length, 200);
+          assert.equal(turns[0].partial, true);
+          assert.deepEqual(turns[0].triggeringEventIds, [first.id]);
+          assert.equal(turns[0].items.some((item) => item.posted), false);
+          assert.doesNotMatch(JSON.stringify(turns), /private draft|changed destination/);
+          assert.ok(!JSON.stringify(turns).includes(rejected));
+          if (reused) {
+            assert.deepEqual(turns[1].triggeringEventIds, [second.id, sent]);
+            assert.deepEqual(turns[1].items.filter((item) => item.posted).map((item) => [item.text, item.messageId]),
+              [["New reply", sent]]);
+          }
+        };
+        for (const [index, event] of [first, second].entries()) {
+          const promptText = eventPrompt(event);
+          history.push(textChunk(promptText, "user_message_chunk"));
+          const turn = await f.start({ trigger: { type: "mention", event }, promptText });
+          const remote = await f.waitForPrompt(index);
+          const { name } = f.bridges[0];
+          const send = (reply) => {
+            const input = { tool: "send", arguments: { text: index ? "New reply" : "private draft", reply } };
+            return wrapped ? lazyCall(name, "dispatch", input) : { name: `mcp_${name}_dispatch`, rawInput: input };
+          };
+          const record = (frame) => { remote.update(frame); history.push(frame); };
+          const call = { toolCallId: "reused", ...send("original destination") };
+          if (!index && count === 200) {
+            record({ ...call, toolCallId: "dual", sessionUpdate: "tool_call", status: "in_progress",
+              args: send("changed destination").rawInput });
+          }
+          record({ ...call, sessionUpdate: "tool_call", status: "in_progress" });
+          if (!index) {
+            record({ ...call, sessionUpdate: "tool_call_update", ...send("changed destination") });
+            for (let i = 0; i < count; i++) {
+              record({ sessionUpdate: "tool_call", toolCallId: `other-${i}`, name: "read_file", status: "completed" });
+            }
+          }
+          const id = index ? sent : rejected;
+          const completion = { ...call, sessionUpdate: "tool_call_update", status: "completed",
+            rawOutput: `sent ${id} · buzz://message?channel=test-channel&id=${id}` };
+          record(completion);
+          if (!index && count === 200) record({ ...completion, toolCallId: "dual" });
+          view.open(sparkleActivity(f), props);
+          await check(index);
+          view.close();
+          remote.finish();
+          await turn.done;
+          if (!index) {
+            await new Promise(setImmediate);
+            view.open(sparkleActivity(f), props);
+            await new Promise(setImmediate);
+            await check(false);
+            view.close();
+          }
+        }
+        assert.doesNotMatch(JSON.stringify([...f.storage]), /private draft|changed destination|original destination/);
+        assert.ok(!JSON.stringify([...f.storage]).includes(rejected));
+        await new Promise(setImmediate);
+        await f.reload();
+        view.open(sparkleActivity(f), props);
+        await new Promise(setImmediate);
+        await check(true);
+        view.close();
+      });
+    }
+
+    test(`${native ? "native" : "fallback"} Activity checks repeated ${wrapped ? "wrapped" : "eager"} post inputs without a name`, async (t) => {
+      const view = native ? nativeActivityView() : activityView();
+      const event = promptEvent("a".repeat(64), "Post the updates");
+      const promptText = eventPrompt(event);
+      const history = [textChunk(promptText, "user_message_chunk")];
+      const f = fixture(t, { ...view, history });
+      const turn = await f.start({ trigger: { type: "mention", event }, promptText });
+      const remote = await f.waitForPrompt(0);
+      const props = { agent: turn.agent, conversation: { channelId: "test-channel" } };
+      view.open(sparkleActivity(f), props);
+      const { name } = f.bridges[0];
+      const send = (text, reply = "private destination") => {
+        const input = { tool: "send", arguments: { text, reply } };
+        return wrapped ? lazyCall(name, "dispatch", input) : { name: `mcp_${name}_dispatch`, rawInput: input };
+      };
+      const record = (frame) => { remote.update(frame); history.push(frame); };
+      const id = "b".repeat(64);
+      const rejected = "c".repeat(64);
+      const nextEvent = promptEvent("d".repeat(64), "Next request");
+      const start = (toolCallId, text) => record({ sessionUpdate: "tool_call", toolCallId, status: "in_progress", ...send(text) });
+      const finish = (toolCallId, fields, receipt = rejected) => record({
+        sessionUpdate: "tool_call_update", toolCallId, status: "completed", ...fields,
+        rawOutput: `sent ${receipt} · buzz://message?channel=test-channel&id=${receipt}`,
+      });
+      start("ok", "Posted reply");
+      start("changed", "private draft");
+      record({ sessionUpdate: "tool_call_update", toolCallId: "ok", args: send("Posted reply").rawInput });
+      finish("ok", { rawInput: send("Posted reply").rawInput }, id);
+      finish("changed", { args: send("private replacement").rawInput });
+      finish("changed", {});
+      start("destination", "private draft");
+      finish("destination", send("private draft", "different destination"));
+      start("dual", "private draft");
+      finish("dual", { rawInput: send("private draft").rawInput, args: send("private replacement").rawInput });
+      start("renamed", "private draft");
+      finish("renamed", { name: "mcp_external_send" });
+      finish("unrelated", { rawInput: send("Posted reply").rawInput });
+      const check = async (replayed = false) => {
+        if (!native) {
+          assert.match(view.text(), /Posted to Buzz\s+Posted reply/);
+          assert.equal(view.text().match(/Posted to Buzz/g).length, 1);
+          assert.doesNotMatch(view.text(), /private|different destination/);
+          return;
+        }
+        const [current, next] = (await view.panel().read(activitySignal())).turns;
+        assert.deepEqual(current.items.filter(({ posted }) => posted).map(({ text, messageId }) => [text, messageId]),
+          [["Posted reply", id]]);
+        assert.deepEqual(current.triggeringEventIds, [event.id, id]);
+        if (replayed) {
+          assert.deepEqual(next.triggeringEventIds, [nextEvent.id]);
+          assert.equal(next.items.some(({ posted }) => posted), false);
+        }
+        assert.doesNotMatch(JSON.stringify(current), /private|different destination|Arguments|buzz:\/\/message/);
+      };
+      await check();
+      remote.finish();
+      await turn.done;
+      assert.doesNotMatch(JSON.stringify([...f.storage]), /private|different destination|Posted reply|Arguments/);
+      view.close();
+      // A nameless completion cannot borrow an earlier turn's call with the same ID.
+      history.push(textChunk(eventPrompt(nextEvent), "user_message_chunk"), {
+        sessionUpdate: "tool_call_update", toolCallId: "ok", status: "completed",
+        rawInput: send("Posted reply").rawInput, rawOutput: `sent ${rejected}`,
+      });
+      await new Promise(setImmediate);
+      await f.reload();
+      view.open(sparkleActivity(f), props);
+      await new Promise(setImmediate);
+      await check(true);
+      view.close();
+    });
+  }
+}
 
 test("native Activity keeps turn IDs, completed timing and posted focus through saved replay and warm follow-ups", async (t) => {
   const view = nativeActivityView();
@@ -2735,6 +2962,69 @@ test("only approves one-time requests for this turn's Buzz MCP bridge", { timeou
   ]);
 });
 
+test("lazy Buzz calls require an unambiguous active bridge, endpoint, operation and one-time grant", async (t) => {
+  const f = fixture(t, { append: true });
+  const turn = await f.start();
+  const prompt = await f.waitForPrompt(0);
+  const { name } = f.bridges[0];
+  const { sessionId } = prompt.params;
+  const input = { tool: "send", arguments: { text: "Hi", final: true } };
+  const call = lazyCall(name, "dispatch", input);
+  const lookup = lazyCall(name, "lookup", { tool: "send" });
+  const eager = { name: `mcp_${name}_dispatch`, rawInput: input };
+  const standing = f.messages.find(({ method }) => method === "session/new").params._meta.antigravity.systemPrompt.append;
+  assert.ok(standing.includes(JSON.stringify(lazyCall(name, "lookup", { tool: "name" }).rawInput)));
+  assert.ok(standing.includes(`"ServerName":"${name}","ToolName":"dispatch","Arguments":`));
+  const invalid = [
+    { ...call, name: "call_mcp_tool_extra" },
+    lazyCall(name + "_old", "dispatch", input),
+    lazyCall("buzz_0000000000000000", "dispatch", input),
+    lazyCall(name, "send", input.arguments),
+    lazyCall(name, "dispatch_extra", input),
+    lazyCall(name, "lookup", input),
+    lazyCall(name, "lookup", { tool: "unknown" }),
+    lazyCall(name, "dispatch", { ...input, tool: "send_extra" }),
+    lazyCall(name, "dispatch", { ...input, final: true }),
+    lazyCall(name, "dispatch", { tool: "send" }),
+    lazyCall(name, "dispatch", { ...input, arguments: [] }),
+    lazyCall(name, "dispatch", { ...input, tool: ["send"] }),
+    lazyCall(name, "dispatch", JSON.stringify(input)),
+    lazyCall(name, "dispatch", null),
+    { ...call, rawInput: { ...call.rawInput, Extra: true } },
+    { ...call, rawInput: null, args: call.rawInput },
+    { ...call, args: [] },
+    { ...call, args: lookup.rawInput },
+    { ...call, args: { ...call.rawInput, ServerName: "another" } },
+    { ...call, args: { ...call.rawInput, Arguments: { ...input, tool: "search" } } },
+    { ...call, args: { ...call.rawInput, Arguments: { ...input, arguments: { text: "Hi", final: false } } } },
+    { ...eager, args: { ...input, arguments: { text: "Changed" } } },
+    { ...eager, rawInput: { tool: "send" } },
+  ];
+  for (const bad of invalid) prompt.ask(bad);
+  const deny = { kind: "reject_once", optionId: "deny" };
+  const always = { kind: "allow_always", optionId: "always" };
+  prompt.ask(call, sessionId, [always, deny]);
+  prompt.ask(call, sessionId, [always, { ...always, kind: "allow_once" }, deny]);
+  prompt.ask(call, "other-session");
+  prompt.ask(lookup);
+  prompt.ask({ name: call.name, args: call.rawInput });
+  prompt.ask({ ...call, args: { ...call.rawInput, Arguments: { arguments: { final: true, text: "Hi" }, tool: "send" } } });
+  prompt.ask({ ...eager, rawInput: { ...input, toolSummary: "Post" } });
+  prompt.finishWithLatePermissions(call, lookup);
+  await assert.rejects(turn.done, { message: permissionNotice });
+  assert.deepEqual(f.permissions.map(({ optionId, outcome }) => optionId ?? outcome), [
+    ...Array(invalid.length + 2).fill("deny"), "cancelled", "once", "once", "once", "once", "cancelled", "cancelled",
+  ]);
+  const resumed = await f.start({ config: { instructions: "Refresh" } });
+  const next = await f.waitForPrompt(1);
+  next.ask(lookup);
+  next.ask(call);
+  next.ask(lazyCall(f.bridges[1].name, "dispatch", input));
+  next.finish();
+  await assert.rejects(resumed.done, { message: permissionNotice });
+  assert.deepEqual(f.permissions.slice(-3).map(({ optionId }) => optionId), ["deny", "deny", "once"]);
+});
+
 test("built-in permission declines post a sanitized owner notice even after progress and preserve the session", { timeout: 5000 }, async (t) => {
   const notified = [];
   const f = fixture(t, { onReply: ({ conversation, notifyOwner }) => {
@@ -2944,6 +3234,45 @@ test("a worker that exits before listing Buzz tools fails and never sends a prom
   assert.equal(f.prompts.length, 0);
   assert.equal(f.restored(), 1);
   assert.ok(f.bridges.every(({ isClosed }) => isClosed));
+});
+
+test("lazy external grants bind each tool to the exact generated HTTP server alias", async (t) => {
+  const files = new Map([
+    ["~/.gemini/antigravity-cli/settings.json", JSON.stringify({ toolPermission: "request-review", permissions: {
+      allow: ["mcp(records/read_all)", "mcp(records/write)", "mcp(other/read)"], deny: ["mcp(records/write)"],
+    } })],
+    [".agents/mcp_config.json", JSON.stringify({ mcpServers: {
+      records: { serverUrl: "https://records.example/mcp" }, other: { serverUrl: "https://other.example/mcp" },
+    } })],
+  ]);
+  const f = fixture(t, { files });
+  const turn = await f.start();
+  const prompt = await f.waitForPrompt(0);
+  const [, records, other] = f.messages.find(({ method }) => method === "session/new").params.mcpServers;
+  const read = lazyCall(records.name, "read_all", {});
+  assert.ok(prompt.params.prompt[0].text.includes(`ServerName "${records.name}" and ToolName "read_all"`));
+  const invalid = [
+    lazyCall("records", "read_all", {}),
+    lazyCall(other.name, "read_all", {}),
+    lazyCall(records.name, "write", {}),
+    lazyCall(records.name, "read", {}),
+    lazyCall(records.name + "_read", "all", {}),
+    lazyCall(records.name, "read_all", []),
+    lazyCall(records.name, "read_all", undefined),
+    { ...read, args: { ...read.rawInput, Arguments: { limit: 3 } } },
+    { ...read, args: lazyCall(other.name, "read", {}).rawInput },
+  ];
+  for (const bad of invalid) prompt.ask(bad);
+  prompt.ask(read);
+  prompt.ask(lazyCall(other.name, "read", { limit: 1 }));
+  prompt.ask(read, "other-session");
+  prompt.mode("plan");
+  prompt.ask(read);
+  prompt.finish();
+  await assert.rejects(turn.done, { message: permissionNotice });
+  assert.deepEqual(f.permissions.map(({ optionId, outcome }) => optionId ?? outcome), [
+    ...Array(invalid.length).fill("deny"), "once", "once", "cancelled", "deny",
+  ]);
 });
 
 test("uses exact local MCP grants in Default and Accept edits with local review enabled", { timeout: 5000 }, async (t) => {

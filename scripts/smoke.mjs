@@ -36,9 +36,8 @@ const readPermissions = [];
 const starts = [];
 const buzzBridges = new Map();
 const catalogTurns = new Map();
-const mcpConfig = process.env.AGY_SMOKE_MCP_SCOPE === 'global'
-  ? join(geminiConfig, 'mcp_config.json')
-  : join(cwd, '.agents', 'mcp_config.json');
+const globalMcp = process.env.AGY_SMOKE_MCP_SCOPE === 'global';
+const workspaceMcp = join(cwd, '.agents', 'mcp_config.json');
 const providerPicks = new Map();
 const providerInstructions = new Map();
 let providerStarted;
@@ -107,8 +106,11 @@ const deniedBuiltins = new Map([
   ['explicit-ask-denied-fixture-turn', functionCall('read_file', { Path: globalSkill })],
 ]);
 
-function buzzCall(alias, tool, args) {
-  return functionCall(`mcp_${alias}_dispatch`, { tool, arguments: args });
+function mcpCall(names, server, tool, args) {
+  const eager = `mcp_${server}_${tool}`;
+  if (names.includes(eager)) return functionCall(eager, args);
+  assert.ok(names.includes('call_mcp_tool'), `missing eager and lazy routes for ${eager}`);
+  return functionCall('call_mcp_tool', { ServerName: server, ToolName: tool, Arguments: args });
 }
 
 async function withinDeadline(task) {
@@ -176,10 +178,11 @@ const server = createServer(async (req, res) => {
     const context = JSON.stringify(contents);
     // Check the configured choice when the turn starts. Later requests in a
     // long tool loop can use a model selected by Antigravity's own routing.
-    if (turn && alias && names.includes(`mcp_${alias}_dispatch`) && !providerPicks.has(turn)) {
+    if (turn && alias && (names.includes(`mcp_${alias}_dispatch`) || names.includes('call_mcp_tool')) && !providerPicks.has(turn)) {
       providerPicks.set(turn, { model, thinking });
     }
-    const externalRead = names.find((name) => /^mcp_buzz_mcp_[a-f0-9]{16}_fixture_read$/.test(name));
+    const external = context.match(/external\/fixture_read: mcp_(buzz_mcp_[a-f0-9]{16})_fixture_read/)?.[1];
+    const buzzCall = (tool, args) => mcpCall(names, alias, 'dispatch', { tool, arguments: args });
     const lastResponse = contents.at(-1)?.parts?.find(({ functionResponse }) => functionResponse)?.functionResponse;
     const workload = catalogTurns.get(turn);
     const isUsageChild = turn === 'usage-child-fixture-turn' ||
@@ -204,10 +207,10 @@ const server = createServer(async (req, res) => {
     } else if (turn === 'standalone-fixture-turn') {
       assert.ok(!JSON.stringify(contents).includes('first-fixture-turn'), 'the timer starts a fresh provider session');
       assert.match(system, /no default Buzz destination/);
-      assert.ok(alias && names.includes(`mcp_${alias}_dispatch`));
+      assert.ok(alias);
       part = lastResponse
         ? { text: 'Plain standalone text.' }
-        : buzzCall(alias, 'send', { channel: 'report-channel', text: 'One-off timer complete.', final: true, audience: 'everyone' });
+        : buzzCall('send', { channel: 'report-channel', text: 'One-off timer complete.', final: true, audience: 'everyone' });
     } else if (turn === 'third-fixture-turn') {
       part = { text: 'Used the saved defaults again.' };
     } else if (turn === 'refresh-fixture-turn') {
@@ -225,21 +228,22 @@ const server = createServer(async (req, res) => {
         assert.ok(names.includes('call_mcp_tool'));
         part = functionCall('call_mcp_tool', { ServerName: 'linear', ToolName: 'send', Arguments: {} });
       } else if (turn === 'unknown-denied-fixture-turn') {
-        assert.ok(alias && names.includes(`mcp_${alias}_dispatch`));
-        part = buzzCall(alias, 'not_in_buzz_catalog', {});
+        assert.ok(alias);
+        part = buzzCall('not_in_buzz_catalog', {});
       } else {
-        assert.ok(externalRead, 'the exact-grant external server was offered');
-        assert.ok(context.includes(`external/fixture_read: ${externalRead}`));
-        const otherRead = externalRead.replace(/fixture_read$/, 'other_read');
-        assert.ok(names.includes(otherRead), 'the ungranted external tool was offered to test denial');
-        part = functionCall(otherRead, { toolSummary: 'Try an ungranted fixture read' });
+        assert.ok(external, 'the exact-grant external server was offered');
+        part = mcpCall(names, external, 'other_read', {});
       }
     } else {
       assert.ok(workload, `unexpected turn ${turn}`);
       assert.ok(alias);
-      assert.deepEqual(names.filter((name) => name.startsWith(`mcp_${alias}_`)).sort(), [
-        `mcp_${alias}_dispatch`, `mcp_${alias}_lookup`,
-      ]);
+      const eager = names.filter((name) => name.startsWith(`mcp_${alias}_`)).sort();
+      if (eager.length) {
+        assert.deepEqual(eager, [`mcp_${alias}_dispatch`, `mcp_${alias}_lookup`]);
+      } else {
+        assert.ok(names.includes('call_mcp_tool'));
+        assert.ok(system.includes('call_mcp_tool'));
+      }
       if (!lastResponse) {
         assert.match(JSON.stringify(message.systemInstruction), /fixture-skill-000/, 'the CLI discovered workspace skills');
         const index = system.match(/Buzz operations: ([a-z_, ]+)\./)[1].split(', ');
@@ -249,10 +253,7 @@ const server = createServer(async (req, res) => {
           assert.ok(contents.some(({ parts }) => parts?.some(({ text }) => text?.includes(workload.previous))),
             `provider saw ${workload.previous} when resuming`);
         }
-        if (workload.external) {
-          assert.ok(externalRead, 'the exact-grant external tool was offered');
-          assert.ok(context.includes(`external/fixture_read: ${externalRead}`));
-        }
+        if (workload.external) assert.ok(external, 'the exact-grant external tool was offered');
       }
       const output = JSON.stringify(lastResponse?.response ?? {});
       assert.match(output, workload.expected ?? /^\{\}$/);
@@ -260,12 +261,12 @@ const server = createServer(async (req, res) => {
       if (next) {
         const { endpoint, tool, args, expected } = next;
         workload.expected = expected;
-        if (endpoint === 'external') part = functionCall(externalRead, {});
+        if (endpoint === 'external') part = mcpCall(names, external, 'fixture_read', {});
         else if (endpoint === 'builtin') {
           assert.ok(names.includes(tool));
           part = functionCall(tool, args);
-        } else if (endpoint === 'lookup') part = functionCall(`mcp_${alias}_lookup`, { tool });
-        else part = buzzCall(alias, tool, args);
+        } else if (endpoint === 'lookup') part = mcpCall(names, alias, 'lookup', { tool });
+        else part = buzzCall(tool, args);
       } else part = { text: workload.reply };
     }
     if (claude) {
@@ -314,7 +315,7 @@ try {
   await mkdir(dirname(attachment), { recursive: true });
   await writeFile(join(cwd, shellSampleName), '');
   await writeFile(join(cwd, timerShellSampleName), '');
-  await mkdir(dirname(mcpConfig), { recursive: true });
+  await mkdir(dirname(workspaceMcp), { recursive: true });
   const settings = JSON.stringify({
     modelProvider: 'gemini',
     toolPermission: 'request-review',
@@ -327,11 +328,13 @@ try {
   const hookConfig = join(geminiConfig, 'hooks.json');
   await writeFile(hookConfig, hooks);
   await writeFile(hookLog, '');
-  const externalConfig = JSON.stringify({ mcpServers: {
-    external: { serverUrl: `${origin}/external`, tools: { fixture_read: { eager: true } } },
-    linear: { serverUrl: `${origin}/linear` },
-  } });
-  await writeFile(mcpConfig, externalConfig);
+  const external = { serverUrl: `${origin}/external`, tools: { fixture_read: { eager: true } } };
+  // Keep the ungranted control visible to agy. With only a global definition,
+  // 1.5.30 rejects linear/send before it asks Sparkle for permission.
+  const linear = { serverUrl: `${origin}/linear` };
+  const configs = new Map([[workspaceMcp, JSON.stringify({ mcpServers: globalMcp ? { linear } : { external, linear } })]]);
+  if (globalMcp) configs.set(join(geminiConfig, 'mcp_config.json'), JSON.stringify({ mcpServers: { external } }));
+  for (const [path, config] of configs) await writeFile(path, config);
   const externalTools = ['fixture_read', 'other_read'].map((name) => ({ name, inputSchema: schema({}) }));
   endpoints.set('/external', (message) => mcp(message, 'external', externalTools, () => {
     requests.push(message.params.name);
@@ -542,11 +545,13 @@ try {
                 readPermissions.push({ path: toolCall.rawInput.Path, kind, locations: toolCall.locations?.map(({ path }) => path) });
               }
               if (['edit_file', 'write_file', 'run_command'].includes(name)) builtinPermissions.push({ name, kind });
-              if (/^mcp_buzz_mcp_/.test(name)) permissions.push({ name, kind });
+              const external = /^mcp_(buzz_mcp_[a-f0-9]{16})_(.+)$/.exec(name);
+              if (external) permissions.push({ name, server: external[1], tool: external[2], kind });
               const buzz = /^mcp_(buzz_[a-f0-9]{16})_(lookup|dispatch)$/.exec(name);
               if (buzz) permissions.push({ name, server: buzz[1], tool: toolCall.rawInput.tool, kind });
               if (name === 'call_mcp_tool') {
-                const { ServerName: server, ToolName: tool } = toolCall.rawInput;
+                const { ServerName: server, ToolName: endpoint, Arguments: input } = toolCall.rawInput;
+                const tool = /^buzz_[a-f0-9]{16}$/.test(server) ? input.tool : endpoint;
                 permissions.push({ name, server, tool, kind });
               }
             }
@@ -770,9 +775,10 @@ try {
   assert.deepEqual([...state], chatBindings, 'the timer leaves chat bindings untouched');
   console.log('Standalone Attention: disabled shell returned a sanitized failure. Enabled shell ran once in a fresh session.');
   assert.deepEqual(requests, ['fixture_read', 'fixture_read', 'fixture_read']);
-  assert.deepEqual(permissions.filter(({ server }) => !server).map(({ name, kind }) => [name.endsWith('_fixture_read'), kind]), [
-    [true, 'allow_once'], [true, 'allow_once'], [false, 'reject_once'], [false, 'reject_once'],
-    [true, 'allow_once'], [false, 'reject_once'],
+  const externalPermissions = permissions.filter(({ server }) => /^buzz_mcp_[a-f0-9]{16}$/.test(server));
+  assert.deepEqual(externalPermissions.map(({ tool, kind }) => [tool, kind]), [
+    ['fixture_read', 'allow_once'], ['fixture_read', 'allow_once'], ['other_read', 'reject_once'],
+    ['other_read', 'reject_once'], ['fixture_read', 'allow_once'], ['other_read', 'reject_once'],
   ]);
   assert.deepEqual(permissions.filter(({ server }) => server === 'linear'), [
     { name: 'call_mcp_tool', server: 'linear', tool: 'send', kind: 'reject_once' },
@@ -785,6 +791,7 @@ try {
   assert.equal(approved.length, 4 * (buzzTools.length * 2 + 1) + 4);
   assert.ok(approved.every(({ kind }) => kind === 'allow_once'));
   assert.equal(new Set(approved.map(({ server }) => server)).size, 4);
+  console.log(`Approved via call_mcp_tool · ${approved.filter(({ name }) => name === 'call_mcp_tool').length} Buzz calls · ${externalPermissions.filter(({ name, kind }) => name === 'call_mcp_tool' && kind === 'allow_once').length} external calls`);
   assert.equal(starts.reduce((total, { prompts }) => total + prompts, 0), 23);
   assert.deepEqual(published, [
     { via: 'mcp', name: 'send', text: 'Posted through Antigravity MCP.', final: true, audience: 'everyone' },
@@ -846,7 +853,7 @@ try {
     await withinDeadline(spec.retire(key));
   }
   assert.equal(active.size, 0);
-  assert.equal(await readFile(mcpConfig, 'utf8'), externalConfig);
+  for (const [path, config] of configs) assert.equal(await readFile(path, 'utf8'), config);
   assert.equal(await readFile(join(appData, 'settings.json'), 'utf8'), settings);
   assert.equal(await readFile(hookConfig, 'utf8'), hooks);
   console.log(`Antigravity CLI started turns with ${saved.model}/${saved.effort}, then ${override.model}/${override.effort} for the override, then ${saved.model}/${saved.effort} again. Buzz and external MCP calls, resumption, Stop, and explicit standalone reporting passed.`);

@@ -37,7 +37,7 @@ const NATIVE_ACTIVITY_TURNS = 50;
 const ACTIVITY_METADATA = 64_000;
 const ACP_HELLO = { protocolVersion: 1, clientCapabilities: {} };
 const BUZZ_SERVER_NAME = /^buzz_[0-9a-f]{16}$/;
-const BUZZ_ACP_TOOL = /^mcp_(buzz_[0-9a-f]{16})_([a-z][a-z0-9_]{0,63})$/;
+const MCP_ACP_TOOL = /^mcp_(buzz_(?:mcp_)?[0-9a-f]{16})_([a-zA-Z0-9_-]+)$/;
 const BUZZ_TOOL_NAME = /^[a-z][a-z0-9_]{0,63}$/;
 const BUZZ_MESSAGE_TOOLS = new Set(["send", "reply_in_subthread"]);
 const LOOKUP = "lookup";
@@ -381,30 +381,82 @@ async function readCatalog(host, workspace, signal) {
   } finally { await acp.close(); }
 }
 
-function buzzAcpName(name) {
-  return typeof name === "string" ? BUZZ_ACP_TOOL.exec(name) : null;
-}
-
-function dispatcherTarget(call, match = buzzAcpName(call?.name)) {
-  if (!match || (match[2] !== LOOKUP && match[2] !== DISPATCH)) return;
-  const input = call.rawInput ?? call.args;
-  if (!record(input) || !Object.hasOwn(input, "tool") || typeof input.tool !== "string" ||
-      !BUZZ_TOOL_NAME.test(input.tool)) return;
-  if (call.rawInput !== undefined && call.args !== undefined &&
-      (!record(call.rawInput) || !record(call.args) || call.args.tool !== input.tool)) return;
-  return { server: match[1], endpoint: match[2], tool: input.tool, args: input.arguments };
-}
-
-function buzzActivityTarget(update, match) {
-  const target = dispatcherTarget(update, match);
-  if (target?.endpoint === DISPATCH) return target;
-  // Replayed sessions can contain the former lazy or direct Buzz calls.
-  const input = update.rawInput ?? update.args;
-  if (update.name === "call_mcp_tool" && typeof input?.ToolName === "string" &&
-      typeof input.ServerName === "string" && BUZZ_SERVER_NAME.test(input.ServerName) && BUZZ_TOOL_NAME.test(input.ToolName)) {
-    return { server: input.ServerName, tool: input.ToolName, args: input.Arguments };
+// ACP can expose a tool by its eager name or route it through call_mcp_tool.
+// Compare the entire JSON payload before choosing either representation.
+function mcpRoute(call) {
+  if (typeof call?.name !== "string") return;
+  const eager = MCP_ACP_TOOL.exec(call.name);
+  if (!eager && call.name !== "call_mcp_tool") return;
+  const { rawInput, args } = call;
+  if ((rawInput !== undefined && !record(rawInput)) || (args !== undefined && !record(args))) return;
+  if (rawInput !== undefined && args !== undefined) {
+    try { if (jsonKey(rawInput) !== jsonKey(args)) return; }
+    catch { return; }
   }
-  if (match && match[2] !== DISPATCH) return { server: match[1], tool: match[2], args: input };
+  const input = rawInput ?? args;
+  if (eager) {
+    // Antigravity adds a summary to eager calls and removes it before forwarding.
+    const { toolSummary, ...payload } = input ?? {};
+    if (toolSummary !== undefined && typeof toolSummary !== "string") return;
+    return { server: eager[1], endpoint: eager[2], input: payload };
+  }
+  if (!input || Object.keys(input).length !== 3 || typeof input.ServerName !== "string" ||
+      typeof input.ToolName !== "string" || !record(input.Arguments)) return;
+  return { server: input.ServerName, endpoint: input.ToolName, input: input.Arguments };
+}
+
+function dispatcherTarget(route) {
+  if (!route || !BUZZ_SERVER_NAME.test(route.server)) return;
+  const { server, endpoint, input } = route;
+  const validate = bridgeValidators.get(endpoint);
+  if (!validate || validate(input, "arguments") || !BUZZ_TOOL_NAME.test(input.tool)) return;
+  return { server, endpoint, tool: input.tool, args: input.arguments };
+}
+
+function buzzActivityTarget(route, bridgeName) {
+  if (!route || !BUZZ_SERVER_NAME.test(route.server) || (bridgeName && route.server !== bridgeName)) return;
+  const { endpoint, input } = route;
+  if (endpoint === DISPATCH) return dispatcherTarget(route);
+  // Lookup describes a schema. Older transcripts also contain direct calls.
+  if (BUZZ_TOOL_NAME.test(endpoint)) return { tool: endpoint, args: input };
+}
+
+function activityToolError(output) {
+  return output?.isError === true || output?.result?.isError === true || output?.error != null;
+}
+
+// An ACP update may omit the name, the input, or both. Once a post is
+// identified, every field repeated for that call must agree. A conflict
+// invalidates the post even if a later frame only carries a receipt.
+function activityPost(update, target, previous, conflicts) {
+  const { toolCallId, name, rawInput, args } = update;
+  // Only the ID outlives the row. A late full completion cannot recreate
+  // a post that was invalidated earlier in this turn.
+  if (conflicts.has(toolCallId)) return null;
+  const invalidate = () => {
+    conflicts.add(toolCallId);
+    return null;
+  };
+  if (previous === null) return BUZZ_MESSAGE_TOOLS.has(target?.tool) ? invalidate() : null;
+  try {
+    if (previous) {
+      if ((name !== undefined && name !== previous.name) ||
+          (rawInput !== undefined && jsonKey(rawInput) !== previous.input) ||
+          (args !== undefined && jsonKey(args) !== previous.input)) return invalidate();
+      return previous;
+    }
+    if (!BUZZ_MESSAGE_TOOLS.has(target?.tool)) {
+      // Conflicting inputs can also prevent the first frame from resolving.
+      if (!target && rawInput !== undefined && args !== undefined &&
+          (name === "call_mcp_tool" || (typeof name === "string" && MCP_ACP_TOOL.test(name))) &&
+          jsonKey(rawInput) !== jsonKey(args)) return invalidate();
+      // A name-only frame can precede the initial input.
+      return rawInput === undefined && args === undefined ? undefined : null;
+    }
+    const text = activityString(target.args?.text);
+    return { name, input: jsonKey(rawInput ?? args), text: text.trim() ? text.slice(0, ACTIVITY_TEXT) : "",
+      clipped: text.length > ACTIVITY_TEXT, file: Boolean(target.args?.path || target.args?.files?.length) };
+  } catch { return invalidate(); }
 }
 
 function ordinaryShellCall(call) {
@@ -430,12 +482,14 @@ function permissionChoice(options, kind) {
 function sessionPermission(request, sessionId, running, bridgeName, bridgeTools, externalTools, allowShellCommands, onDecline, scopedRead = false) {
   if (running && sessionId && request?.sessionId === sessionId && Array.isArray(request.options)) {
     const call = request.toolCall;
-    const target = dispatcherTarget(call);
-    const buzz = target?.server === bridgeName && bridgeTools?.has(target.tool);
+    const route = mcpRoute(call);
+    const target = dispatcherTarget(route);
+    const buzz = target && target.server === bridgeName && bridgeTools?.has(target.tool);
+    const external = route && externalTools?.get(route.server)?.has(route.endpoint);
     const identified = typeof call?.toolCallId === "string" && call.toolCallId;
     const shell = allowShellCommands && identified && ordinaryShellCall(call);
     const approval = permissionChoice(request.options, "allow_once");
-    if (approval && (buzz || externalTools?.has(call?.name) || shell || scopedRead)) {
+    if (approval && (buzz || external || shell || scopedRead)) {
       return { outcome: "selected", optionId: approval.optionId };
     }
     if (identified && request.options.some((option) =>
@@ -701,12 +755,16 @@ function serverName(prefix, reserved) {
 
 function attachExternal(definitions, reserved) {
   const tools = new Map();
+  const routes = [];
   const servers = definitions.map(({ server, transport, allowed }) => {
     const name = serverName("buzz_mcp_", reserved);
-    for (const tool of allowed) tools.set(`mcp_${name}_${tool}`, `${server}/${tool}`);
+    tools.set(name, new Set(allowed));
+    for (const tool of allowed) {
+      routes.push(`- ${server}/${tool}: mcp_${name}_${tool} or call_mcp_tool with ServerName "${name}" and ToolName "${tool}"`);
+    }
     return { ...transport, name };
   });
-  return { servers, tools };
+  return { servers, tools, routes: routes.join("\n") };
 }
 
 function standingPrompt(instructions, bridgeName, tools, conversation) {
@@ -716,6 +774,7 @@ function standingPrompt(instructions, bridgeName, tools, conversation) {
   const hints = [
     `Use mcp_${bridgeName}_${LOOKUP} with {"tool":"name"} to get a Buzz operation's exact argument schema and usage guidance.`,
     `Use mcp_${bridgeName}_${DISPATCH} with {"tool":"name","arguments":{...}} to run the operation. Pass {} for operations with no arguments.`,
+    `If those tools are lazy-loaded, use call_mcp_tool with {"ServerName":"${bridgeName}","ToolName":"lookup","Arguments":{"tool":"name"}} for the schema or {"ServerName":"${bridgeName}","ToolName":"dispatch","Arguments":{"tool":"name","arguments":{...}}} to run it. Never use a Buzz operation as ToolName.`,
     `Buzz operations: ${[...tools.keys()].sort().join(", ")}.`,
   ].join("\n");
   return `${instructions}\n\n${hints}\n${routing}`;
@@ -740,12 +799,17 @@ function savedPlace(key) {
 
 class Transcript {
   view = { items: [], clipped: false };
+  // Keep the original input out of the rendered transcript.
+  posts = new Map();
+  postConflicts = new Set();
   nextReply = 0;
   turn = 0;
   turnPending = true;
   continuingReply = false;
 
   startTurn() {
+    this.posts.clear();
+    this.postConflicts.clear();
     this.turnPending = true;
     this.continuingReply = false;
   }
@@ -778,26 +842,23 @@ class Transcript {
       const previous = items[index];
       if (!previous) this.continuingReply = false;
       // Keep tool labels and status, plus the body of a successful Buzz post.
-      const match = buzzAcpName(update.name);
-      const candidate = buzzActivityTarget(update, match);
-      const target = !bridgeName || candidate?.server === bridgeName ? candidate : undefined;
+      const route = mcpRoute(update);
+      const target = buzzActivityTarget(route, bridgeName);
       // Follow-up frames may repeat the outer name without the arguments.
-      const wrapped = match?.[2] === DISPATCH || update.name === "call_mcp_tool";
+      const wrapped = route?.endpoint === DISPATCH || update.name === "call_mcp_tool";
       const toolName = target?.tool ?? (wrapped && previous?.name ? previous.name : update.name);
       const name = typeof toolName === "string" && /^[A-Za-z_][\w.-]{0,127}$/.test(toolName) ? toolName : previous?.name;
       const category = TOOL_KINDS.get(update.kind) ?? previous?.category;
-      const messageTool = target && BUZZ_MESSAGE_TOOLS.has(target.tool);
-      const text = messageTool ? target?.args?.text : undefined;
-      // Status-only updates can arrive after the frame holding the input.
-      const buzzMessage = typeof text === "string" && text.trim()
-        ? { text: text.slice(0, ACTIVITY_TEXT), clipped: text.length > ACTIVITY_TEXT }
-        : target && !messageTool ? undefined : previous?.buzzMessage;
+      const post = activityPost(update, target, this.posts.get(id), this.postConflicts);
+      const status = TOOL_STATUSES.has(update.status) ? update.status : previous?.status;
+      const toolError = previous?.toolError || activityToolError(update.rawOutput);
+      const buzzMessage = status === "completed" && !toolError && post?.text
+        ? { text: post.text, clipped: post.clipped } : undefined;
       item = {
-        id, tool: true, name, category, buzzMessage,
-        status: TOOL_STATUSES.has(update.status) ? update.status : previous?.status,
+        id, tool: true, name, category, buzzMessage, status, toolError,
         hasOutput: update.rawOutput != null || (Array.isArray(update.content) && update.content.length > 0) || previous?.hasOutput,
-        toolError: previous?.toolError || update.rawOutput?.isError === true,
       };
+      this.posts.set(id, post);
     } else return false;
 
     const next = items.slice();
@@ -805,7 +866,7 @@ class Transcript {
     if (index < 0) next.push(item);
     else next[index] = item;
     const overflow = next.length > ACTIVITY_ITEMS;
-    if (overflow) next.shift();
+    if (overflow) this.posts.delete(next.shift().id);
     this.view = { items: next, clipped: clipped || overflow };
     this.turn = turn;
     this.turnPending = false;
@@ -931,9 +992,11 @@ class ActivityPrompt {
   }
 }
 
+const SENT_RECEIPT = /^sent ([0-9a-f]{64})(?: · buzz:\/\/message\?channel=[^&\s]+&id=\1(?:&thread=[^&\s]+)?)?(?:\r?\n|$)/;
+
 function activityReceipt(value) {
   if (typeof value === "string") {
-    const sent = /^sent ([0-9a-f]{64})(?:\r?\n|$)/.exec(value)?.[1];
+    const sent = SENT_RECEIPT.exec(value)?.[1];
     if (sent) return sent;
     if (/^\s*[\[{]/.test(value)) {
       try { value = JSON.parse(value); } catch { return; }
@@ -942,7 +1005,7 @@ function activityReceipt(value) {
   if (value?.isError || value?.error || value?.result?.isError) return;
   const blocks = Array.isArray(value) ? value : value?.result?.content ?? value?.content;
   return Array.isArray(blocks) ? blocks.map((block) =>
-    /^sent ([0-9a-f]{64})(?:\r?\n|$)/.exec(activityString(block?.content?.text ?? block?.text))?.[1]).find(Boolean)
+    SENT_RECEIPT.exec(activityString(block?.content?.text ?? block?.text))?.[1]).find(Boolean)
     : undefined;
 }
 
@@ -986,6 +1049,7 @@ class NativeTranscript {
   ordinal = 0;
   itemCount = 0;
   toolCalls = new Map();
+  postConflicts = new Set();
   constructor(key, sessionId, history) {
     this.place = savedPlace(key);
     this.sessionId = sessionId;
@@ -1007,6 +1071,7 @@ class NativeTranscript {
     this.itemNumber = 0;
     this.lastChunk = undefined;
     this.toolCalls.clear();
+    this.postConflicts.clear();
     this.itemCount += turn.items.length;
     this.publish([...this.view.turns, turn]);
   }
@@ -1036,7 +1101,7 @@ class NativeTranscript {
     }
     let partial = this.turn.partial;
     if (items.length > ACTIVITY_ITEMS) {
-      items.shift();
+      this.toolCalls.delete(items.shift().id);
       this.itemCount--;
       partial = true;
     }
@@ -1162,39 +1227,32 @@ class NativeTranscript {
     const { toolCallId } = update;
     const id = `${this.turn.turnId}:tool:${toolCallId}`;
     const index = this.turn.items.findIndex((item) => item.id === id);
-    const previous = this.toolCalls.get(toolCallId);
+    const previous = this.toolCalls.get(id);
     const state = previous ?? { id, type: "tool", toolCallId, at: 0, title: "", kind: "other",
       status: "", input: "", output: "", diffs: [], paths: [], truncated: false };
     const status = TOOL_STATUSES.has(update.status) ? update.status : state.status;
     const terminal = ["completed", "failed", "cancelled"].includes(status);
-    const route = buzzActivityTarget(update, buzzAcpName(update.name));
-    const buzz = route && (!bridgeName || route.server === bridgeName) ? route : undefined;
+    const buzz = buzzActivityTarget(mcpRoute(update), bridgeName);
     const name = activityString(update.name);
     const title = buzz?.tool || state.title || name || activityString(update.title);
     const paths = [...new Set([...state.paths, ...(Array.isArray(update.locations)
       ? update.locations.slice(0, ACTIVITY_ITEMS).map((loc) => activityString(loc?.path).slice(0, 1000)).filter(Boolean) : [])])].slice(0, ACTIVITY_ITEMS);
     const at = state.at || (update.sessionUpdate === "tool_call" && !terminal ? when : 0);
     const completedAt = terminal && at ? state.completedAt ?? (when >= at ? when : undefined) : undefined;
-    const { buzz: wasBuzz, origin: previousOrigin, postText, failed, receipt, completedAt: _completedAt, ...fields } = state;
-    const isBuzz = Boolean(buzz || wasBuzz);
+    const { origin: previousOrigin, post: priorPost, failed, receipt, completedAt: _completedAt, ...fields } = state;
+    const post = activityPost(update, buzz, priorPost, this.postConflicts);
     let origin = previousOrigin;
-    if (isBuzz || name.startsWith("mcp_") || name === "call_mcp_tool") origin = "mcp";
+    if (buzz || name.startsWith("mcp_") || name === "call_mcp_tool") origin = "mcp";
     else if (!origin && (name || update.sessionUpdate === "tool_call")) origin = "acp";
     const details = origin !== "acp" ? { output: "", diffs: [], truncated: false }
       : Array.isArray(update.content) ? activityToolDetails(update, paths) : {};
     const tool = { ...fields, ...details, title: title.slice(0, 1000), at, status, paths,
       kind: activityString(update.kind) || state.kind, ...(completedAt && { completedAt }) };
-    let body = postText;
-    if (buzz && BUZZ_MESSAGE_TOOLS.has(buzz.tool)) {
-      body = activityString(buzz.args?.text).trim() ? buzz.args.text : postText;
-      if (!body && (buzz.args?.path || buzz.args?.files?.length)) body = "Posted a file to Buzz.";
-    }
-    const isError = failed || update.rawOutput?.isError === true ||
-      update.rawOutput?.result?.isError === true || update.rawOutput?.error != null;
-    const postedId = isBuzz && body && (activityReceipt(update.rawOutput) || activityReceipt(update.content) ||
+    const body = post?.text || (post?.file ? "Posted a file to Buzz." : undefined);
+    const isError = failed || activityToolError(update.rawOutput);
+    const postedId = body && (activityReceipt(update.rawOutput) || activityReceipt(update.content) ||
       receipt || (!bridgeName && activityEventId(this.replayedMetadata()?.replies?.[id])));
-    this.toolCalls.set(toolCallId, { ...tool, buzz: isBuzz, origin, postText: body?.slice(0, ACTIVITY_TEXT), failed: isError, receipt: postedId });
-    if (this.toolCalls.size > ACTIVITY_ITEMS) this.toolCalls.delete(this.toolCalls.keys().next().value);
+    this.toolCalls.set(id, { ...tool, origin, post, failed: isError, receipt: postedId });
     if (body?.trim() && status === "completed" && !isError) {
       const displayed = this.turn.items[index];
       return this.put({
@@ -2233,7 +2291,7 @@ class Runtime {
             markSeen();
             replyText = "";
             if (BACKGROUND_TOOLS.has(update.name)) background = true;
-            const target = dispatcherTarget(update);
+            const target = dispatcherTarget(mcpRoute(update));
             const buzz = target?.endpoint === DISPATCH && target.server === current.name && bridgeTools.has(target.tool);
             delivery.step?.(buzz ? target.tool : update.kind || "tool");
           } else if (update?.sessionUpdate === "agent_thought_chunk") markSeen();
@@ -2308,8 +2366,7 @@ class Runtime {
         if (delivery.current?.() === false) { delivery.ignored?.(); return; }
       }
       standing = renderStanding(entry.name);
-      routes = CLIENT_APPROVAL_MODES.has(entry.approvalMode)
-        ? [...entry.external.tools].map(([alias, target]) => `- ${target}: ${alias}`).join("\n") : "";
+      routes = CLIENT_APPROVAL_MODES.has(entry.approvalMode) ? entry.external.routes : "";
       const heads = [];
       if (!entry.append && standing !== entry.presentedStanding) {
         heads.push(entry.presentedStanding ? `Current standing instructions and Buzz tool routes:\n${standing}` : standing);
