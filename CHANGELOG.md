@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+- Support tools that Antigravity CLI 1.5.30 loads on demand through `call_mcp_tool`. Sparkle still checks Buzz calls against the active bridge and external MCP grants against the exact server and tool.
+- Preserve message IDs and reply focus in live and saved Activity when Buzz 1.0.18 includes a message link in the send receipt.
+- If updates for the same tool call disagree about a Buzz post, Activity hides that post for the rest of the turn. Later turns can reuse the same tool call ID.
+- Update the Buzz community directory listing metadata and setup instructions.
+- Reorganize the README so installation, configuration, and troubleshooting are easier to find.
+
 ## 0.1.0
 
 First release of Sparkle, a Buzz plugin for Antigravity.
