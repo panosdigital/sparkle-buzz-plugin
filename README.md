@@ -6,6 +6,8 @@ Run local [Antigravity](https://antigravity.google) agents in [Buzz](https://buz
 
 Sparkle is an independent **panosdigital** project and is not affiliated with, sponsored by, or endorsed by Google, Block, or the Buzz maintainers.
 
+See [CHANGELOG.md](CHANGELOG.md) for release history.
+
 ## Features
 
 - Choose a model and thinking level from your local Antigravity CLI, with per-message thinking overrides in Buzz’s composer.
