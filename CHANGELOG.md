@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+Buzz Desktop 1.0.22 is in preview ([1.0.22-preview.4](https://github.com/block/buzz-app/releases/tag/v1.0.22-preview.4)). [1.0.21](https://github.com/block/buzz-app/releases/tag/v1.0.21) remains the latest stable release.
+
+- Keep workspace tools scoped to the active conversation in DMs and owner-only private Solo chats on the Buzz Desktop 1.0.22 preview. Sparkle passes `workspaceAccess: true` to `kit.tools(...)`. Standalone timers and watches remain unbound to any conversation. The manifest and host grants are unchanged, and Buzz 1.0.21 and earlier ignore the new option.
+- Decode gzip-compressed Vertex requests from Antigravity CLI 1.6.1 in the local smoke test while continuing to accept plain JSON from 1.5.30 and 1.5.31. The fixture simulates a disabled service at `businessaicode.googleapis.com` so the CLI falls back to its bundled defaults, checks TLS SNI and the HTTP Host against each CONNECT destination, and closes tunnel sockets on shutdown.
+- Link to the changelog from the [README](README.md).
+
 ## 0.1.1
 
 - Support tools that Antigravity CLI 1.5.30 loads on demand through `call_mcp_tool`. Sparkle still checks Buzz calls against the active bridge and external MCP grants against the exact server and tool.
