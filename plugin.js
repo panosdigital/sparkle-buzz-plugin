@@ -13,6 +13,8 @@ const USAGE_LEGACY_FILE = 50 * USAGE_PAGE;
 const USAGE_EDGE = 64 * 1024;
 const USAGE_READERS = 4;
 const USAGE_TREE_LIMIT = 512;
+const USAGE_CACHE_SESSIONS = 2048;
+const USAGE_CACHE_RECORDS = 32768;
 const USAGE_SESSION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const USAGE_AGENT_KEY = /^[0-9a-f]{64}(?:@[A-Za-z0-9._~%-]{1,512})?$/;
 const USAGE_WAKE = /^(?:timer|watch|catch-up|source)\/[^\s]{1,240}$/;
@@ -1457,8 +1459,44 @@ function usageRows() {
 const usagePath = (path) => path.replaceAll("\\", "/").replace(/\/$/, "");
 const missingUsagePath = (error) => /(?:No such file|os error [23]\)$)/i.test(error?.message ?? "");
 
+function sameUsageFile(before, after) {
+  return before && after && before.fileId === after.fileId && before.size === after.size &&
+    before.mtimeMs === after.mtimeMs && before.ctimeMs === after.ctimeMs;
+}
+
+function usageStamp(stat) {
+  if (!stat || !usageTime(stat.size) || typeof stat.fileId !== "string" || !stat.fileId ||
+      !Number.isFinite(stat.mtimeMs) || stat.mtimeMs <= 0 || !Number.isFinite(stat.ctimeMs) || stat.ctimeMs <= 0) return;
+  const { fileId, size, mtimeMs, ctimeMs } = stat;
+  return { fileId, size, mtimeMs, ctimeMs };
+}
+
+// Keep only completed file parses and verified edge stamps. Membership, tree
+// ownership, visibility and the time window are evaluated on every request.
+function usageCache() {
+  const entries = new Map();
+  let records = 0;
+  function remove(key) {
+    records -= entries.get(key)?.count ?? 0;
+    entries.delete(key);
+  }
+  return {
+    get: (key) => entries.get(key),
+    update(key, transcript, edges) {
+      remove(key);
+      if (!transcript && !edges.size) return;
+      const count = edges.size + (transcript ? transcript.result.observations.length + transcript.result.childHints.size : 0);
+      if (count > USAGE_CACHE_RECORDS) return;
+      entries.set(key, { transcript, edges, count });
+      records += count;
+      while (entries.size > USAGE_CACHE_SESSIONS || records > USAGE_CACHE_RECORDS) remove(entries.keys().next().value);
+    },
+  };
+}
+
 function usageReader(host, runtime, agents) {
   const readFile = usageFileReads();
+  const cache = usageCache();
   const canCheckFiles = typeof host.readLink === "function" || typeof host.listFiles === "function";
   const paged = canCheckFiles && typeof host.readFilePage === "function";
   async function checkDirectory(path, io) {
@@ -1477,17 +1515,18 @@ function usageReader(host, runtime, agents) {
     } else return; // Older Desktop builds can verify only the directory.
     throw new Error("Could not verify transcript file path");
   }
-  async function transcript(directory, io, signal) {
+  async function transcript(directory, io, signal, cached) {
     const path = `${directory}/logs/transcript.jsonl`;
-    let rows = usageRows();
+    const rows = usageRows();
     const gaps = [];
-    let before, checked = false, changed = false;
+    let before, hit, checked = false, changed = false;
     try {
       await checkFile(path, io);
       checked = true;
       before = host.stat ? await io(() => host.stat(path)) : undefined;
       const limit = paged ? USAGE_FILE : USAGE_LEGACY_FILE;
-      if (before?.size > limit) gaps.push("Transcript exceeds the file size limit");
+      if (sameUsageFile(cached?.stamp, before)) hit = cached;
+      else if (before?.size > limit) gaps.push("Transcript exceeds the file size limit");
       else if (paged) {
         let offset = 0, size = before?.size;
         do {
@@ -1525,20 +1564,20 @@ function usageReader(host, runtime, agents) {
     if (before && !changed) {
       const after = await io(() => host.stat(path)).catch(() => undefined);
       signal.throwIfAborted();
-      changed ||= !after || before.fileId !== after.fileId || before.size !== after.size ||
-        before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs;
+      changed = !sameUsageFile(before, after);
     }
     if (changed) {
-      rows = usageRows();
       gaps.push("Transcript changed during the read");
-    }
-    const result = rows.finish();
+    } else if (hit) return hit;
+    const result = (changed ? usageRows() : rows).finish();
     for (const gap of gaps) result.gaps.add(gap);
-    return result;
+    // Parse gaps belong to the bytes. I/O failures must be retried.
+    return { result, stamp: canCheckFiles && !gaps.length ? usageStamp(before) : undefined };
   }
 
-  async function children(directory, hints, io, signal) {
+  async function children(directory, hints, io, signal, cached) {
     const folder = `${directory}/subagents`;
+    const stamps = new Map();
     let names;
     try {
       await checkDirectory(folder, io);
@@ -1550,10 +1589,10 @@ function usageReader(host, runtime, agents) {
         names = files.map(({ path }) => usagePath(path)).filter((path) => path.startsWith(`${folder}/`))
           .map((path) => path.slice(folder.length + 1)).filter((name) => !name.includes("/"));
       } else names = [...hints].map((id) => `${id}.json`);
-      if (!names.length) return { ids: [] };
+      if (!names.length) return { ids: [], stamps };
     } catch (error) {
       signal.throwIfAborted();
-      return { ids: [], gap: !missingUsagePath(error) && error?.message !== `Could not find ${folder}` };
+      return { ids: [], stamps, gap: !missingUsagePath(error) && error?.message !== `Could not find ${folder}` };
     }
     const ids = [], edges = [...new Set(names.filter((name) => name.endsWith(".json")))].sort();
     let gap = edges.length >= USAGE_TREE_LIMIT;
@@ -1563,20 +1602,28 @@ function usageReader(host, runtime, agents) {
       const path = `${folder}/${name}`;
       try {
         await checkFile(path, io);
-        if (host.stat && (await io(() => host.stat(path))).size > USAGE_EDGE) throw new Error("Large subagent record");
+        const before = host.stat ? await io(() => host.stat(path)) : undefined;
+        if (before?.size > USAGE_EDGE) throw new Error("Large subagent record");
         if (host.stat) await checkFile(path, io);
-        const bytes = await io(() => host.readFile(path));
-        await checkFile(path, io);
-        if (bytes.length > USAGE_EDGE) throw new Error("Large subagent record");
-        const edge = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-        if (edge?.conversationId !== id || !usageTime(edge.spawnStepIndex)) throw new Error("Invalid subagent record");
+        const stamp = canCheckFiles && usageStamp(before);
+        if (!sameUsageFile(cached?.get(id), stamp)) {
+          const bytes = await io(() => host.readFile(path));
+          await checkFile(path, io);
+          if (bytes.length > USAGE_EDGE || (stamp && bytes.length !== stamp.size)) throw new Error("Invalid subagent record size");
+          const edge = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+          if (edge?.conversationId !== id || !usageTime(edge.spawnStepIndex)) throw new Error("Invalid subagent record");
+        }
+        if (stamp) {
+          if (!sameUsageFile(stamp, await io(() => host.stat(path)))) throw new Error("Subagent record changed");
+          stamps.set(id, stamp);
+        }
         ids.push(id);
       } catch {
         signal.throwIfAborted();
         gap = true;
       }
     }
-    return { ids, gap };
+    return { ids, gap, stamps };
   }
 
   return async (agent, { since, signal }) => {
@@ -1617,9 +1664,12 @@ function usageReader(host, runtime, agents) {
     const nodeReads = new Map(), claims = new Map(), trees = [];
     const readNode = async (id) => {
       const directory = `${brain}/${id}/.system_generated`;
-      const result = await transcript(directory, io, signal);
-      const edges = await children(directory, result.childHints, io, signal);
-      return { result, edges };
+      const key = JSON.stringify([agent.key, directory]);
+      const cached = cache.get(key);
+      const log = await transcript(directory, io, signal, cached?.transcript);
+      const edges = await children(directory, log.result.childHints, io, signal, cached?.edges);
+      cache.update(key, log.stamp ? log : undefined, edges.stamps);
+      return { result: log.result, edges };
     };
     const worker = async () => {
       for (let candidate; (candidate = queue.shift());) {
@@ -1654,13 +1704,14 @@ function usageReader(host, runtime, agents) {
         if (claims.get(node) > 1) { gaps.add("Subagent is linked to multiple session trees"); continue; }
         first = Math.min(first, result.first);
         last = Math.max(last, result.last);
-        observations.push(...result.observations);
+        observations.push(result.observations);
         for (const gap of result.gaps) gaps.add(node === id ? gap : `Subagent: ${gap}`);
       }
       const lastAt = Number.isFinite(last) ? last : gaps.size ? at : -Infinity;
       if (lastAt < since) return [];
       return [{ id, place, wake, startedAt: Number.isFinite(first) ? first : lastAt, lastAt,
-        observations: observations.sort((a, b) => a.at - b.at), gaps: [...gaps].sort() }];
+        observations: observations.flat().map((row) => ({ ...row, tokens: { ...row.tokens } })).sort((a, b) => a.at - b.at),
+        gaps: [...gaps].sort() }];
     });
     const reads = agents.conversationReads?.(agent.key), projected = [];
     for (const { place, wake, ...data } of snapshots.sort((a, b) => b.lastAt - a.lastAt || a.id.localeCompare(b.id))) {

@@ -31,7 +31,7 @@ const deferred = () => {
 };
 
 function fixture(t, { readable = true, paging = true, listing = true, linkCheck = true, files = new Map(), overrides = {} } = {}) {
-  const bindings = new Map(), starts = new Map(), calls = [];
+  const bindings = new Map(), starts = new Map(), calls = [], metadata = new Map();
   let registration, dispose;
   const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
   const never = () => assert.fail("Usage performed a write or started an agent");
@@ -58,7 +58,7 @@ function fixture(t, { readable = true, paging = true, listing = true, linkCheck 
     readFile: async (path) => { calls.push(["whole", path]); return contents(path); },
     ...(linkCheck && { readLink: async () => null }),
     ...(paging && {
-      stat: async (path) => ({ size: contents(path).length, fileId: path, mtimeMs: 1, ctimeMs: 1 }),
+      stat: async (path) => ({ size: contents(path).length, fileId: path, mtimeMs: 1, ctimeMs: 1, ...metadata.get(path) }),
       readFilePage: async (path, start, end) => {
         calls.push(["page", path, start, end]);
         const data = contents(path);
@@ -81,7 +81,8 @@ function fixture(t, { readable = true, paging = true, listing = true, linkCheck 
     ...(readable !== null && { conversationReads: (key) => ({ ownerReadable: (channel) => typeof readable === "function" ? readable(key, channel) : readable }) }),
   } });
   return {
-    calls,
+    calls, files, metadata,
+    reads: () => calls.splice(0).filter(([kind]) => kind === "page" || kind === "whole").map(([, path]) => path),
     bind(agent, session, place = `channel/${root}`, label = "#Owner title", at = time) {
       const key = bindingPrefix + JSON.stringify([agent.key, place]);
       bindings.set(key, JSON.stringify({ id: session, at, label, cwd: "/work", cursor: "opaque" }));
@@ -118,6 +119,194 @@ test("reads bound active transcripts and folds verified descendants into one sna
   assert.equal((await f.usage())[0].revision, snapshot.revision);
   f.log(id(3), plan({ at: recent, model: "gemini-4-neon-high", output_tokens: 1 }));
   assert.notEqual((await f.usage())[0].revision, snapshot.revision);
+});
+
+test("warm trees reuse file contents across windows and return independent snapshots", async (t) => {
+  const f = fixture(t);
+  f.bind(owner, id(1));
+  f.log(id(1), plan({ input_tokens: 7 }));
+  for (const child of [id(2), id(3)]) {
+    f.edge(id(1), child);
+    f.log(child, plan({ at: recent, output_tokens: 5 }));
+  }
+  f.files.set(transcript(id(3)), f.files.get(transcript(id(3))) + "{");
+  const cold = await f.usage();
+  assert.match(cold[0].gaps.join(), /Unfinished transcript record/);
+  assert.deepEqual(f.reads(), [transcript(id(1)), sidecar(id(1), id(2)), sidecar(id(1), id(3)), transcript(id(2)), transcript(id(3))]);
+  const [warm, inclusive, excluded] = await Promise.all([f.usage(), f.usage(owner, Date.parse(recent)), f.usage(owner, Date.parse(recent) + 1)]);
+  assert.deepEqual(warm, cold);
+  assert.deepEqual(inclusive, cold);
+  assert.deepEqual(excluded, []);
+  warm[0].observations[0].tokens.input = 99;
+  warm[0].observations[1].model = "edited";
+  assert.equal(cold[0].observations[0].tokens.input, 7);
+  assert.deepEqual(await f.usage(), cold);
+  assert.deepEqual(f.reads(), []);
+});
+
+test("invalidates appended, rewritten, replaced, truncated and deleted transcripts", async (t) => {
+  const f = fixture(t);
+  const path = transcript(id(1));
+  f.bind(owner, id(1));
+  async function check(...expected) {
+    const [snapshot] = await f.usage();
+    assert.deepEqual(snapshot.observations.map(({ tokens }) => tokens.input), expected);
+    assert.deepEqual(f.reads(), [path]);
+    assert.deepEqual(await f.usage(), [snapshot]);
+    assert.deepEqual(f.reads(), []);
+  }
+  const row = (n) => plan({ input_tokens: n });
+  f.log(id(1), row(1));
+  await check(1);
+  const second = plan({ step: 2, input_tokens: 8 });
+  f.log(id(1), row(1), second);
+  await check(1, 8);
+  const stat = {};
+  f.metadata.set(path, stat);
+  for (const [field, value, n] of [["mtimeMs", 2, 2], ["ctimeMs", 3, 3], ["fileId", "replacement", 4]]) {
+    stat[field] = value;
+    f.log(id(1), row(n), second);
+    await check(n, 8);
+  }
+  f.log(id(1), row(5));
+  await check(5);
+  f.files.delete(path);
+  const [missing] = await f.usage();
+  assert.deepEqual(missing.observations, []);
+  assert.match(missing.gaps.join(), /could not be read/);
+  f.log(id(1), row(6));
+  await check(6);
+});
+
+test("relists old trees and revalidates changed, removed and recreated edges", async (t) => {
+  const f = fixture(t);
+  const edge = sidecar(id(1), id(2));
+  const read = () => f.usage(owner, Date.parse(recent));
+  f.bind(owner, id(1));
+  f.log(id(1), plan());
+  f.log(id(2), plan({ at: recent, output_tokens: 8 }));
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(f.reads(), [transcript(id(1))]);
+  f.edge(id(1), id(2));
+  const linked = await read();
+  assert.equal(linked[0].observations.length, 2);
+  assert.deepEqual(f.reads(), [edge, transcript(id(2))]);
+  f.metadata.set(edge, { ctimeMs: 2 });
+  f.edge(id(1), id(2), { conversationId: id(3) });
+  const [invalid] = await f.usage();
+  assert.equal(invalid.observations.length, 1);
+  assert.match(invalid.gaps.join(), /could not be verified/);
+  assert.deepEqual(f.reads(), [edge]);
+  f.edge(id(1), id(2));
+  assert.deepEqual(await read(), linked);
+  assert.deepEqual(f.reads(), [edge]);
+  f.files.delete(edge);
+  assert.deepEqual(await read(), []);
+  f.edge(id(1), id(2));
+  assert.deepEqual(await read(), linked);
+  assert.deepEqual(f.reads(), [edge]);
+});
+
+test("drops an edge replaced during verification and retries it on the next request", async (t) => {
+  const edge = sidecar(id(1), id(2));
+  let version = "original", replace = false;
+  const f = fixture(t, { overrides: { stat: async (path) => {
+    const fileId = path === edge ? version : path;
+    if (path === edge && replace) version = "replacement";
+    return { fileId, size: bytes(f.files.get(path)).length, mtimeMs: 1, ctimeMs: 1 };
+  } } });
+  f.bind(owner, id(1));
+  f.log(id(1), plan());
+  f.log(id(2), plan());
+  f.edge(id(1), id(2));
+  const cold = await f.usage();
+  assert.equal(cold[0].observations.length, 2);
+  f.reads();
+  replace = true;
+  const [changed] = await f.usage();
+  assert.equal(changed.observations.length, 1);
+  assert.match(changed.gaps.join(), /could not be verified/);
+  assert.deepEqual(await f.usage(), cold);
+  assert.deepEqual(f.reads(), [edge]);
+});
+
+test("evicts the oldest session while retaining recently reused parses", async (t) => {
+  const f = fixture(t, { overrides: { listEntries: async () => [] } });
+  async function visit(n) {
+    f.bind(owner, id(n));
+    f.log(id(n), plan());
+    assert.equal((await f.usage())[0].id, id(n));
+  }
+  for (let n = 1; n <= 2048; n++) await visit(n);
+  f.reads();
+  await visit(1);
+  await visit(2049);
+  await visit(1);
+  await visit(2);
+  assert.deepEqual(f.reads(), [transcript(id(2049)), transcript(id(2))]);
+});
+
+test("warm reads refuse linked directories, transcripts and edges and recheck other memberships", async (t) => {
+  let link;
+  const f = fixture(t, { overrides: {
+    resolveDirectory: async (path) => path === link ? "/outside" : path.replace(/^~/, "/home/test"),
+    readLink: async (path) => path === link ? "/outside" : null,
+  } });
+  f.bind(owner, id(1));
+  f.log(id(1), plan());
+  f.edge(id(1), id(2));
+  f.log(id(2), plan({ input_tokens: 9 }));
+  const cold = await f.usage();
+  assert.equal(cold[0].observations.length, 2);
+  for (const path of [brain, generated(id(2)) + "/logs", transcript(id(2)), generated(id(1)) + "/subagents", sidecar(id(1), id(2))]) {
+    link = path;
+    const [blocked] = await f.usage();
+    assert.ok(blocked.gaps.length);
+    assert.equal(blocked.observations.length, link === brain ? 0 : 1);
+    link = undefined;
+    assert.deepEqual(await f.usage(), cold);
+  }
+  f.bind(secondCommunity, id(2));
+  const [restricted] = await f.usage();
+  assert.equal(restricted.observations.length, 1);
+  assert.match(restricted.gaps.join(), /root session/);
+  f.reads();
+  assert.equal((await f.usage(secondCommunity))[0].observations[0].tokens.input, 9);
+  assert.deepEqual(f.reads(), [transcript(id(2))]);
+  f.index(secondAgent, id(1));
+  assert.deepEqual(await f.usage(), []);
+  assert.deepEqual(f.reads(), []);
+});
+
+test("retries transient failures and bypasses reuse without trustworthy metadata or path checks", async (t) => {
+  let failed = true;
+  const data = bytes(emit(plan()));
+  let pages = 0;
+  const f = fixture(t, { overrides: { readFilePage: async () => {
+    pages++;
+    if (failed) throw new Error("interrupted");
+    return { bytes: data, size: data.length };
+  } } });
+  f.bind(owner, id(1));
+  f.log(id(1), plan());
+  assert.match((await f.usage())[0].gaps.join(), /could not be read/);
+  failed = false;
+  const recovered = await f.usage();
+  assert.deepEqual(recovered[0].gaps, []);
+  assert.deepEqual(await f.usage(), recovered);
+  assert.equal(pages, 2);
+  f.metadata.set(transcript(id(1)), { ctimeMs: undefined });
+  assert.deepEqual(await f.usage(), recovered);
+  assert.deepEqual(await f.usage(), recovered);
+  assert.equal(pages, 4);
+  await t.test("directory-only checks", async (t) => {
+    const legacy = fixture(t, { listing: false, linkCheck: false });
+    legacy.bind(owner, id(1));
+    legacy.log(id(1), plan());
+    await legacy.usage();
+    await legacy.usage();
+    assert.deepEqual(legacy.reads(), [transcript(id(1)), transcript(id(1))]);
+  });
 });
 
 test("filters exact memberships, refuses protected agents before I/O, and ignores unbound transcripts", async (t) => {
