@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { gunzipSync } from 'node:zlib';
 import { apply } from '../plugin.js';
 import { readClaudeRequest, startVertexFixture, writeClaudeReply } from './fixtures/vertex-provider.mjs';
 
@@ -128,9 +129,17 @@ const server = createServer(async (req, res) => {
       res.end(JSON.stringify({ access_token: 'fixture-token', token_type: 'Bearer', expires_in: 3600 }));
       return;
     }
+    const encoding = req.headers['content-encoding']?.trim().toLowerCase() ?? 'identity';
+    if (encoding !== 'identity' && encoding !== 'gzip') {
+      req.resume();
+      res.writeHead(415).end();
+      return;
+    }
     const data = [];
     for await (const part of req) data.push(part);
-    let message = JSON.parse(Buffer.concat(data).toString('utf8') || 'null');
+    let body = Buffer.concat(data);
+    if (encoding === 'gzip') body = gunzipSync(body, { maxOutputLength: 16 * 1024 * 1024 });
+    let message = JSON.parse(body.toString('utf8') || 'null');
     if (endpoints.has(path)) {
       if (req.method !== 'POST') { res.writeHead(405).end(); return; }
       const result = await endpoints.get(path)(message, req);
