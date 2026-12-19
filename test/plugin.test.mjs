@@ -381,7 +381,7 @@ function fixture(t, options = {}) {
           };
         },
         standalonePrompt: (agent, text) => `Standalone for ${agent.key}\n${text}`,
-        tools: (_agent, conversation) => async (message) => {
+        tools: (_agent, conversation, toolOptions) => async (message) => {
           if (message.method === "tools/list") return { result: { tools: options.tools ?? [
             { name: "send", inputSchema: { type: "object" } },
             { name: "reply_in_subthread", inputSchema: { type: "object" } },
@@ -391,7 +391,7 @@ function fixture(t, options = {}) {
             toolCalls.push(message.params);
             routed.push(conversation?.route);
           }
-          if (message.method === "tools/call") await options.beforeTool?.(message);
+          if (message.method === "tools/call") await options.beforeTool?.(message, conversation, toolOptions);
           if (message.method === "tools/call" && options.toolResponse) {
             const response = await options.toolResponse(message);
             if (response !== undefined) return response;
@@ -999,6 +999,31 @@ test("keeps a thread on its claimed bridge and loads its saved cursor after plug
   assert.equal(f.bridges[1].isClosed, false);
   assert.equal(f.processes[0].closed, true);
   assert.equal(f.processes[1].closed, false);
+});
+
+test("workspace access uses the active conversation and stays unbound for runOnce", { timeout: 5000 }, async (t) => {
+  const calls = [];
+  const f = fixture(t, {
+    tools: [{ name: "workspace_list", inputSchema: { type: "object" } }],
+    beforeTool: (_message, conversation, options) => {
+      calls.push({ conversation, workspaceAccess: options?.workspaceAccess });
+    },
+  });
+  const first = await f.start({ channel: "alpha", root: "one" });
+  const left = await f.waitForPrompt(0);
+  const second = await f.start({ channel: "beta", root: "two" });
+  const right = await f.waitForPrompt(1);
+  const once = f.startOnce({ input: { channel: "alpha", root: "one" } });
+  const timer = await f.waitForPrompt(2);
+  for (const remote of [right, timer, left]) {
+    await remote.call("workspace_list", {});
+    remote.finishWithLateText();
+  }
+  await Promise.all([first.done, second.done]);
+  assert.deepEqual(await once, { ok: true });
+  assert.deepEqual(calls.map(({ workspaceAccess }) => workspaceAccess), [true, true, true]);
+  assert.equal(calls[1].conversation, undefined);
+  assert.deepEqual(calls.map(({ conversation }) => conversation?.key), ["beta/two", undefined, "alpha/one"]);
 });
 
 test("concurrent threads dispatch and finish on their own Buzz bridges", { timeout: 5000 }, async (t) => {

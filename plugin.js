@@ -2166,6 +2166,7 @@ class Runtime {
         throw new SparkleError("The workspace changed. Choose New session to work in the new folder.");
       }
       const tool = this.kit.tools(delivery.agent, conversation, {
+        workspaceAccess: true,
         read: (path) => {
           stopSignal.throwIfAborted();
           entry?.lost.signal.throwIfAborted();
