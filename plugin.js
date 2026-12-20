@@ -81,20 +81,79 @@ class ModelUnavailableError extends SparkleError {
   }
 }
 
-function modelRejected(error, selecting, model) {
-  // Provider failures can be nested in ACP data or embedded in the message.
-  // Use them only for classification. Only the local selection can supply a tag.
-  const detail = JSON.stringify(error).replace(/[_-]/g, " ").toLowerCase();
+function modelRejected(error, model) {
+  // Only provider error fields carry evidence. Request IDs and metadata keys
+  // can look like status codes or model failures.
+  const fields = [];
+  function collect(value, depth, key) {
+    if (depth > 6) return;
+    if (typeof value === "string") {
+      fields.push(["message", "error", "data"].includes(key) ? value.replaceAll(model, "<id>") : value);
+    } else if (record(value)) {
+      for (const field of ["code", "status", "statusCode", "httpStatus", "type", "reason", "message", "error", "data", "cause"]) {
+        if (typeof value[field] === "number") fields.push(String(value[field]));
+        else collect(value[field], depth + 1, field);
+      }
+    }
+  }
+  collect(error, 0);
+  const detail = fields.join("\n").replace(/[_-]/g, " ").toLowerCase();
   if (/\b(?:401|402|403|408|429|499|50[0234]|32000)\b|auth|credential|api ?key|sign ?in|login|permission|forbidden|access denied|token expired/.test(detail) ||
       /quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
       /timed? ?out|deadline|abort|cancel|transport|connect|network|socket|econn|epipe|eof|dns|fetch failed|service unavailable|broken pipe|stream closed|tls|proxy/.test(detail)) return false;
-  if (selecting) return true;
-  // A prompt can fail for many reasons. Require an explicit model failure.
-  const normalized = typeof model === "string" && model.replace(/[_-]/g, " ").toLowerCase();
-  const text = normalized ? detail.replaceAll(normalized, "<id>").replace(/['"`\\]/g, "") : detail;
+  const text = detail.replace(/['"`\\]/g, "");
   return /\bmodel(?:s?[/ ]<id>)? (?:is )?(?:unavailable|not (?:found|available|supported)|does not exist|unsupported)\b/.test(text) ||
-    /\b(?:unknown|unsupported|invalid) model\b/.test(text);
+    /\b(?:unknown|unsupported|invalid|unavailable|rejected) model\b|\bmodel (?:<id> )?(?:was )?rejected\b/.test(text);
 }
+
+// agy 1.6.1 can send a provider failure as assistant text followed by end_turn.
+// Hold possible warnings through their continuations before exposing any text.
+class AgentMessages {
+  constructor(emit) { this.emit = emit; }
+
+  update(update) {
+    const kind = update?.sessionUpdate;
+    if (kind === "user_message_chunk" || kind === "tool_call") this.flush();
+    if (kind === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
+      let text = update.content.text;
+      // Replayed text can combine a reply and a warning in one frame.
+      const marker = this.pending ? 0 : text.search(/^[ \t]*⚠/m);
+      if (marker >= 0) {
+        if (marker > 0) {
+          const before = text.slice(0, marker);
+          if (before.trim()) this.emit({ ...update, content: { ...update.content, text: before } });
+          text = text.slice(marker);
+        }
+        this.pending ??= update;
+        this.text = ((this.text ?? "") + text).slice(0, FRAME_LIMIT);
+        const start = this.text.trimStart();
+        const prefix = "⚠ agent executor error:";
+        if (!prefix.startsWith(start) && !start.startsWith(prefix)) this.flush();
+        return;
+      }
+    }
+    this.emit(update);
+  }
+
+  flush() {
+    if (!this.pending) return;
+    const { pending, text } = this;
+    this.pending = this.text = undefined;
+    if (/^\s*⚠ agent executor error:\s*(?:generating and executing:|models?[/ :]|error\b|status:|rpc error:|\d{3}\b|auth|quota|rate limit|connection|transport|timeout)/i.test(text)) {
+      this.diagnostic = text;
+    } else {
+      this.emit({ ...pending, content: { ...pending.content, text } });
+    }
+  }
+
+  finish() {
+    this.flush();
+    const diagnostic = this.diagnostic;
+    this.diagnostic = undefined;
+    return diagnostic;
+  }
+}
+
 class CleanupError extends SparkleError {}
 class CapacityError extends SparkleError {}
 class SetupConnectionError extends Error {
@@ -238,7 +297,7 @@ class Acp {
     if (method === "session/load") {
       return new SparkleError("Antigravity CLI could not load the saved session. Retry, or choose New session to start fresh.");
     }
-    if (model && modelRejected(error, label === "model", model)) return new ModelUnavailableError(model);
+    if (model && modelRejected(error, model)) return new ModelUnavailableError(model);
     if (method === "session/set_config_option") {
       return new SparkleError(`Antigravity CLI could not select the ${label}. Refresh the choices and retry.`);
     }
@@ -1861,12 +1920,13 @@ class Runtime {
     };
     const unsubscribe = this.subscribe(abortIfWorking);
     const transcript = this.nativeActivity ? new NativeTranscript(key, binding.id, binding.activity) : new Transcript();
+    const messages = new AgentMessages((update) => transcript.record(update));
     // The viewer owns only this connection. It never sends a prompt, cancels
     // a session, or attaches the turn's Buzz tool bridge.
     const acp = new Acp(this.host, {
       permission: () => ({ outcome: "cancelled" }),
       update: (event) => {
-        if (!admission.aborted && event?.sessionId === binding.id) transcript.record(event.update);
+        if (!admission.aborted && event?.sessionId === binding.id) messages.update(event.update);
       },
     });
     try {
@@ -1878,6 +1938,7 @@ class Runtime {
         throw new SparkleError("Antigravity CLI does not support loading saved activity.");
       }
       await acp.request("session/load", { sessionId: binding.id, cwd: binding.cwd, mcpServers: [] }, admission);
+      messages.finish();
       transcript.finishLoad?.();
       return transcript.view;
     } finally {
@@ -2063,6 +2124,7 @@ class Runtime {
         : saved ? new NativeTranscript(key, saved.id, saved.activity) : undefined,
     };
     if (!this.nativeActivity) this.showActivity(entry);
+    entry.messages = new AgentMessages((update) => entry.turn?.update(update, entry));
     const acp = entry.acp = new Acp(this.host, {
       configOptions: (options) => this.applyOptions(entry, options),
       permission: (request, reply) => !entry.retired && entry.turn
@@ -2074,7 +2136,7 @@ class Runtime {
           if (update?.sessionUpdate === "current_mode_update") entry.approvalMode = update.currentModeId;
           else if (update?.sessionUpdate === "config_option_update") this.applyOptions(entry, update.configOptions);
         }
-        if (entry.replaying || acp.promptPending) entry.turn?.update(update, entry);
+        if (entry.replaying || acp.promptPending) entry.messages.update(update);
       },
     });
     this.entries.add(entry);
@@ -2124,6 +2186,7 @@ class Runtime {
         cwd, mcpServers: [buzz, ...entry.external.servers], ...(saved && { sessionId: saved.id }),
         ...(entry.append && { _meta: { antigravity: { systemPrompt: { append: standing } } } }),
       }, setup);
+      entry.messages.finish();
       entry.replaying = false;
       entry.id = saved?.id ?? session?.sessionId;
       if (typeof entry.id !== "string" || !entry.id) throw new SparkleError("Antigravity CLI returned no session ID.");
@@ -2214,7 +2277,7 @@ class Runtime {
     let entry, activeTurn, prompt, finalCall, standing, routes, saved, promptStop, model;
     let started = false, seen = false, posted = false, finalFailed = false, finalPending = false;
     let accepting = false, completed = false, failed = false, permissionDeclined = false, background = false;
-    let replyText = "", executorError;
+    let replyText = "";
     const downloads = new Set();
     const acceptsTools = (current) => current.turn === activeTurn && accepting && !current.retired &&
       !current.lost.signal.aborted && !posted && !finalPending && !stopSignal.aborted && delivery.current?.() !== false;
@@ -2359,13 +2422,6 @@ class Runtime {
         },
         update: (update, current) => {
           if (stopSignal.aborted) return;
-          // agy 1.6.1 can report a provider failure as text followed by end_turn.
-          // Keep the diagnostic out of both Activity and the fallback reply.
-          if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" &&
-              typeof update.content.text === "string" && update.content.text.trimStart().startsWith("⚠ agent executor error:")) {
-            if (accepting) executorError = current.acp.rpcError("session/prompt", { message: update.content.text }, { model });
-            return;
-          }
           if (current.transcript?.record(update, accepting ? current.name : undefined) && !this.nativeActivity) {
             this.activityChanged();
           }
@@ -2474,10 +2530,11 @@ class Runtime {
       accepting = started = true;
       delivery.accepted?.();
       const result = await entry.acp.request("session/prompt", { sessionId: entry.id, prompt: [{ type: "text", text }] }, signal, TURN_MS, { model });
+      const diagnostic = entry.messages.finish();
       accepting = false;
       signal.throwIfAborted();
       promptStop = result?.stopReason;
-      if (promptStop === "end_turn" && executorError) throw executorError;
+      if (promptStop === "end_turn" && diagnostic) throw entry.acp.rpcError("session/prompt", { message: diagnostic }, { model });
       completed = promptStop === "end_turn";
       if (completed) markSeen();
       await waitForFinal(finalCall, stopSignal);

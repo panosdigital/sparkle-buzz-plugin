@@ -1117,6 +1117,9 @@ test("model picker reports the failed selection and leaves actionable text for o
     [{ promptError: { code: -32603, message: "Model 'claude-test' does not exist PRIVATE" } },
       { config, model: "claude-test" }, "claude-test"],
     [{ promptError: { code: -32603, data: { code: "MODEL_NOT_FOUND" } } }, { config }, config.model],
+    [{ promptError: { code: -32603, message: "Model unavailable", data: { requestId: 429 } } }, {}, "gemini-default"],
+    [{ modelDefault: "quota-429", modelChoices: [{ value: "quota-429", name: "Fixture" }],
+      promptError: { code: -32603, message: "Model 'quota-429' is unavailable" } }, {}, "quota-429"],
   ]) {
     const replies = [];
     const f = fixture(t, { ...options, onReplyOptions: (value) => replies.push(value) });
@@ -1133,6 +1136,9 @@ test("model picker excludes non-model options and conflicting provider failures"
   for (const options of [
     { rejectOption: "mode", rpcError: unavailable },
     { rejectOption: "thinking-id", rpcError: unavailable },
+    { rejectOption: "model", rpcError: true },
+    { rejectOption: "model", rpcError: { code: -32603, message: "Session not found" } },
+    { promptError: { code: -32603, message: "Invalid input", data: { model_not_found: false } } },
     { promptError: { code: -32603, message: "Service unavailable PRIVATE" } },
     ...[-32000, 429, "quota exceeded", "deadline exceeded", "timeout", "aborted", "transport error",
       "connection lost", "rate_limit_exceeded", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED"].flatMap((reason) => {
@@ -1168,6 +1174,41 @@ test("model picker handles agy executor warnings followed by end_turn without pu
     assert.deepEqual(replies, [{ notifyOwner: true, ...(tagged && { modelUnavailable: "gemini-test" }) }]);
     assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
   }
+});
+
+test("split executor diagnostics stay out of fallback text and live and saved Activity", async (t) => {
+  const view = nativeActivityView();
+  const history = [];
+  const replies = [];
+  const f = fixture(t, { ...view, history, onReplyOptions: (value) => replies.push(value) });
+  const turn = await f.start();
+  const remote = await f.waitForPrompt(0);
+  const props = { agent: turn.agent, conversation: { channelId: "test-channel" } };
+  view.open(sparkleActivity(f), props);
+  history.push(textChunk(remote.params.prompt[0].text, "user_message_chunk"));
+  for (const part of ["Starting.", "⚠ agent exe", "cutor error:", " models/gemini-default is not found PRIVATE", " PRIVATE tail"]) {
+    remote.chunk(part);
+    history.push(textChunk(part));
+  }
+  const live = await view.panel().read(activitySignal());
+  remote.finish();
+  await assert.rejects(turn.done, /selected model is unavailable/);
+  assert.deepEqual(replies, [{ notifyOwner: true, modelUnavailable: "gemini-default" }]);
+  assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
+  view.update(props);
+  const saved = await view.panel().read(activitySignal());
+  for (const transcript of [live, saved]) {
+    assert.match(JSON.stringify(transcript), /Starting\./);
+    assert.doesNotMatch(JSON.stringify(transcript), /PRIVATE|⚠ agent/);
+  }
+  view.close();
+});
+
+test("a reply explaining the executor prefix remains ordinary text", async (t) => {
+  const text = "⚠ agent executor error: is the prefix to look for.";
+  const f = fixture(t, { onPrompt(prompt) { prompt.chunk(text); prompt.finish(); } });
+  await (await f.start()).done;
+  assert.deepEqual(f.replies, [{ via: "fallback", text }]);
 });
 
 test("model picker never posts a standalone failure", async (t) => {
@@ -1350,6 +1391,7 @@ test("Activity replays the selected saved conversation after plugin reload", { t
       textChunk("Hidden Buzz prompt", "user_message_chunk"),
       textChunk("Saved "),
       textChunk("reply."),
+      textChunk("⚠ agent executor error: generating and executing: Error 401, Message: PRIVATE DIAGNOSTIC"),
       { sessionUpdate: "tool_call", toolCallId: "tool", name: "saved_lookup", status: "completed",
         content: [{ type: "content", content: { type: "text", text: "Sensitive saved result" } }] },
       textChunk("Second hidden prompt", "user_message_chunk"),
@@ -1381,6 +1423,7 @@ test("Activity replays the selected saved conversation after plugin reload", { t
   release.resolve();
   await new Promise(setImmediate);
   const replay = view.text();
+  assert.doesNotMatch(replay, /PRIVATE DIAGNOSTIC/);
   assert.match(replay, /Turn 1[\s\S]*Saved reply\.[\s\S]*saved_lookup · Completed[\s\S]*Turn 2[\s\S]*Heading[\s\S]*next_lookup · Failed/);
   assert.doesNotMatch(replay, /Hidden Buzz prompt|Second hidden prompt|Continuation of prompt|Sensitive saved result|private-credential|PRIVATE RESULT/);
   assert.match(replay, /<img src=x> \[unsafe\]\(javascript:alert\(1\)\)/);
