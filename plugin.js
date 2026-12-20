@@ -28,7 +28,8 @@ const READ_SCOPE_MS = 2_000;
 const TURN_MS = 30 * 60_000;
 const IDLE_MS = 15 * 60_000;
 const WARM_LIMIT = 12;
-const HOST_LIMITS = new Set(["Too many processes are running", "Too many MCP servers are running"]);
+const PROCESS_LIMIT = "Too many processes are running";
+const HOST_LIMITS = new Set([PROCESS_LIMIT, "Too many MCP servers are running"]);
 const BACKGROUND_TOOLS = new Set(["schedule", "invoke_subagent", "manage_subagents", "swarm"]);
 const FRAME_LIMIT = 4 * 1024 * 1024;
 const ACTIVITY_ITEMS = 200;
@@ -203,10 +204,11 @@ class Acp {
     this.buffer = "";
   }
 
-  async open(cwd, signal, trackLate) {
+  async open(cwd, signal, { trackLate, makeRoom } = {}) {
     try {
       const spawning = this.host.spawn("agy", {
         cwd,
+        ...(makeRoom && { makeRoom }),
         onStdout: (data) => this.receive(data),
       });
       this.process = await acquireResource(spawning, signal, async (process) => {
@@ -2042,6 +2044,16 @@ class Runtime {
     return [...this.warm.values()].find((entry) => entry.ready && !entry.turn && !this.lanes.has(entry.key));
   }
 
+  async stopIdle() {
+    const entry = !this.disposed && this.idleEntry();
+    if (!entry) return false;
+    // closeEntry removes the worker synchronously. A new turn waits for
+    // teardown, but the host needs only process exit, not MCP closure.
+    const closing = this.closeEntry(entry);
+    await untilAbort(Promise.race([entry.acp.exited, closing]), AbortSignal.timeout(9_000));
+    return true;
+  }
+
   forgetEntry(entry) {
     clearTimeout(entry.timer);
     if (this.warm.get(entry.key) === entry) this.warm.delete(entry.key);
@@ -2174,7 +2186,7 @@ class Runtime {
       entry.initializeMcp = turn.tool;
       void bridge.closed.then(() => this.loseEntry(entry, new SparkleError("The Buzz tool bridge closed. Try again.")));
       setup.throwIfAborted();
-      await acp.open(cwd, setup, track);
+      await acp.open(cwd, setup, { trackLate: track, makeRoom: { signal: setup } });
       void acp.exited.then(() => this.loseEntry(entry, acp.failure), () => this.loseEntry(entry, acp.failure));
       entry.capabilities = await initialize(acp, setup);
       entry.append = entry.capabilities._meta?.antigravity?.systemPrompt?.append === true;
@@ -2485,6 +2497,8 @@ class Runtime {
         } catch (error) {
           if (attempt || admission.aborted || delivery.current?.() === false) throw error;
           if (error instanceof CapacityError) {
+            // A cooperating host has already exhausted its bounded retry budget.
+            if (error.message === PROCESS_LIMIT && this.host.onProcessLimit) throw error;
             const idle = this.idleEntry();
             if (!idle) throw error;
             await untilAbort(this.closeEntry(idle), admission);
@@ -3324,5 +3338,11 @@ export function apply(ctx) {
       subscribe: runtime.subscribe,
     },
   });
-  ctx.effect(() => () => runtime.dispose());
+  ctx.effect(() => {
+    const unsubscribe = host.onProcessLimit?.(() => runtime.stopIdle());
+    return () => {
+      unsubscribe?.();
+      return runtime.dispose();
+    };
+  });
 }

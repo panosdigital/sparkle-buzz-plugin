@@ -204,6 +204,7 @@ function fixture(t, options = {}) {
   });
 
   const host = {
+    ...(options.onProcessLimit && { onProcessLimit: options.onProcessLimit }),
     resolveDirectory: options.resolveDirectory ?? (async (path) => path.replace(/^~/, "/home/test")),
     readFile: async (path) => new TextEncoder().encode(options.files?.get(path) ?? ""),
     async serveMcp(handler) {
@@ -227,10 +228,11 @@ function fixture(t, options = {}) {
       await options.beforeBridge?.();
       return bridge;
     },
-    async spawn(id, { args, cwd, onStdout }) {
+    async spawn(id, spawnOptions) {
+      const { args, cwd, onStdout } = spawnOptions;
       assert.equal(id, "agy");
       assert.equal(args, undefined);
-      await options.admitSpawn?.();
+      await options.admitSpawn?.(spawnOptions);
       let bridge;
       assert.match(cwd, /^(?:\/|[A-Za-z]:[\\/])/);
       const exit = deferred();
@@ -4201,6 +4203,116 @@ test("evicts at 15 minutes idle, keeps the cursor and restores CLI defaults afte
   assert.match(b.params.prompt[0].text, /saved cursor-1/);
   b.finish();
   await next.done;
+});
+
+test("process limit requests exclude catalog and saved Activity on a legacy host", async (t) => {
+  const view = nativeActivityView();
+  const starts = [];
+  const f = fixture(t, { ...view, admitSpawn: (options) => starts.push(options), onPrompt: (p) => p.finish() });
+  await f.registration.models({ config: {} });
+  const turn = await f.start();
+  await turn.done;
+  await f.reload();
+  view.open(sparkleActivity(f), { agent: turn.agent, conversation: { channelId: "test-channel" } });
+  await view.panel().read(activitySignal());
+  view.close();
+  assert.deepEqual(starts.map((options) => "makeRoom" in options), [false, true, false]);
+});
+
+for (const action of ["Stop", "unload", "standalone cancellation"]) {
+  test(`process limit wait ends on ${action}`, { timeout: 5000 }, async (t) => {
+    const waiting = deferred();
+    const lifetime = new AbortController();
+    const f = fixture(t, {
+      admitSpawn: ({ makeRoom }) => {
+        waiting.resolve(makeRoom?.signal);
+        if (makeRoom) return new Promise((_, reject) => {
+          makeRoom.signal.addEventListener("abort", () => reject(makeRoom.signal.reason), { once: true });
+        });
+      },
+    });
+    const once = action === "standalone cancellation";
+    const turn = once ? f.startOnce({ signal: lifetime.signal }) : await f.start();
+    const signal = await waiting.promise;
+    assert.ok(signal instanceof AbortSignal);
+    assert.equal(signal.aborted, false);
+    if (once) {
+      lifetime.abort();
+      assert.equal((await turn).ok, false);
+    } else if (action === "Stop") await turn.stop();
+    else await f.reload();
+    assert.equal(signal.aborted, true);
+    assert.equal(f.processes.length, 0);
+  });
+}
+
+test("process limit yields the oldest idle worker, protects reuse and unregisters on unload", async (t) => {
+  const listeners = new Set();
+  const f = fixture(t, {
+    onProcessLimit(stop) {
+      listeners.add(stop);
+      return () => listeners.delete(stop);
+    },
+  });
+  const [stop] = listeners;
+  assert.equal(await stop(), false);
+  for (const [i, root] of ["a", "b", "c", "a"].entries()) {
+    const turn = await f.start({ root });
+    (await f.waitForPrompt(i)).finish();
+    await turn.done;
+  }
+  const active = await f.start({ root: "b" });
+  assert.equal(await stop(), true);
+  assert.deepEqual(f.processes.map((p) => p.closed), [false, false, true]);
+  const prompt = await f.waitForPrompt(4);
+  assert.equal(await stop(), true);
+  assert.equal(await stop(), false);
+  assert.equal(f.processes[1].closed, false);
+  prompt.finish();
+  await active.done;
+  await f.reload();
+  assert.equal(listeners.size, 1);
+  assert.equal(listeners.has(stop), false);
+  assert.equal(await stop(), false);
+});
+
+test("process limit reserves one eviction through confirmed exit before same-thread resume", async (t) => {
+  let stop;
+  const f = fixture(t, {
+    onProcessLimit(callback) { stop = callback; },
+    kill: () => {},
+    onPrompt: (p) => p.finish(),
+  });
+  await (await f.start()).done;
+  let answered = false;
+  const stopping = stop().then((result) => { answered = true; return result; });
+  assert.equal(await stop(), false);
+  const next = await f.start();
+  await new Promise(setImmediate);
+  assert.equal(answered, false);
+  assert.equal(f.prompts.length, 1);
+  assert.equal(f.processes.length, 1);
+  f.processes[0].exit();
+  assert.equal(await stopping, true);
+  await next.done;
+  assert.equal(f.processes.length, 2);
+  assert.equal(f.bridges[0].isClosed, true);
+});
+
+test("process limit cannot interrupt an opening worker or restart a spent host wait", async (t) => {
+  let stop, attempts = 0;
+  const f = fixture(t, {
+    onProcessLimit(callback) { stop = callback; },
+    onPrompt: (p) => p.finish(),
+    async admitSpawn() {
+      if (++attempts === 1) assert.equal(await stop(), false);
+      else throw "Too many processes are running";
+    },
+  });
+  await (await f.start({ root: "a" })).done;
+  await assert.rejects((await f.start({ root: "b" })).done, /Too many processes/);
+  assert.equal(attempts, 2);
+  assert.equal(f.processes[0].closed, false);
 });
 
 test("keeps 12 warm pairs across agents and evicts the least recently used settled pair", async (t) => {
