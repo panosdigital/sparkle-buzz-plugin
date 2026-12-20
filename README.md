@@ -83,10 +83,13 @@ Sparkle uses the Antigravity CLI on the machine running Buzz. You can authentica
 The manifest requests:
 
 - **Process access:** launch `agy acp --process-per-session`.
+- **Environment variables (Buzz Desktop 1.0.22+):** Buzz passes device-wide variables to every Sparkle CLI process. For a saved Sparkle agent, it also passes that agent’s variables to turns, model discovery, and saved Activity reads. Credential checks use only device-wide variables. Review the grant before updating. Only share values you trust Sparkle and its child processes to access.
 - **File access:** resolve the workspace and read files for host-authorized operations such as attachments, Antigravity settings, and Usage reads.
 - **MCP access:** serve a loopback Buzz bridge bound to the admitted agent and conversation.
 
 Buzz authorizes and signs its own operations. External MCP servers follow Antigravity’s own tool permissions and policy.
+
+Use **Environment variables** in the agent’s settings to edit its local values. When switching to Sparkle from another harness, Buzz keeps the previous list private until you choose **Share**. Choose **Clear** to remove it. Older hosts that refuse this grant run Sparkle without Buzz’s saved variables.
 
 Sparkle stores session bindings, timing/event metadata, and daily usage-start indexes locally. It does not collect or send telemetry. Buzz, Antigravity, and connected services retain their own storage and data-handling policies; prompts, files, and tool calls may reach the configured model provider and connected services.
 

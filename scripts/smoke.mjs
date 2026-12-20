@@ -482,11 +482,12 @@ try {
           close: async () => { endpoints.delete(path); stopped(); },
         };
       },
-      async spawn(id, { args, cwd, onStdout }) {
+      async spawn(id, { args, cwd, onStdout, secrets }) {
         assert.equal(id, 'agy');
         assert.equal(args, undefined);
+        assert.deepEqual(secrets, ['agent-env']);
         const [processSpec] = manifest.host.processes;
-        assert.deepEqual(manifest.host.processes, [{ id: 'agy', program: 'agy', args: ['acp', '--process-per-session'] }]);
+        assert.deepEqual(manifest.host.processes, [{ id: 'agy', program: 'agy', args: ['acp', '--process-per-session'], agentEnv: true }]);
         const child = spawn(executable, [
           ...processSpec.args, '--gemini-dir', geminiData, '--log-file', join(root, 'acp.log'), '--disable-telemetry',
           ...(vertex ? ['--cloud_code_endpoint', origin] : []),

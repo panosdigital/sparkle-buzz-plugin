@@ -233,13 +233,27 @@ class Acp {
     this.buffer = "";
   }
 
-  async open(cwd, signal, { trackLate, makeRoom } = {}) {
+  async spawn(options, signal, envAgent) {
     try {
-      const spawning = this.host.spawn("agy", {
+      return await this.host.spawn("agy", {
+        ...options, secrets: ["agent-env"], ...(envAgent && { envAgent }),
+      });
+    } catch (error) {
+      // Before Buzz 1.0.22 only bundled plugins could request agent-env.
+      signal.throwIfAborted();
+      if (error?.name === "AbortError" ||
+          (error?.message ?? error) !== "That secret is not available to this process") throw error;
+      return this.host.spawn("agy", options);
+    }
+  }
+
+  async open(cwd, signal, { trackLate, makeRoom, envAgent } = {}) {
+    try {
+      const spawning = this.spawn({
         cwd,
         ...(makeRoom && { makeRoom }),
         onStdout: (data) => this.receive(data),
-      });
+      }, signal, envAgent);
       this.process = await acquireResource(spawning, signal, async (process) => {
         await process.kill();
         if (trackLate) await process.exited;
@@ -465,7 +479,7 @@ async function setSelection(acp, sessionId, option, value, signal) {
   return options;
 }
 
-async function readCatalog(host, workspace, signal) {
+async function readCatalog(host, workspace, signal, envAgent) {
   let cwd;
   try { cwd = await untilAbort(host.resolveDirectory(workspace, { create: false }), signal); }
   catch {
@@ -475,7 +489,7 @@ async function readCatalog(host, workspace, signal) {
   signal.throwIfAborted();
   const acp = new Acp(host, { permission: () => ({ outcome: "cancelled" }), update: () => {} });
   try {
-    await acp.open(cwd, signal);
+    await acp.open(cwd, signal, { envAgent });
     await initialize(acp, signal);
     const { sessionId, configOptions } = await acp.request("session/new", { cwd, mcpServers: [] }, signal);
     if (!sessionId) throw new SparkleError("Antigravity CLI returned no session ID.");
@@ -1880,25 +1894,26 @@ class Runtime {
     for (const listener of this.listeners) listener();
   }
 
-  catalog(workspace) {
+  catalog(workspace, agent) {
+    const key = JSON.stringify([workspace, agent?.key, agent?.pubkey]);
     const now = Date.now();
     for (const [path, entry] of this.catalogs) {
       if (entry.expires <= now) this.catalogs.delete(path);
     }
-    const existing = this.catalogs.get(workspace);
+    const existing = this.catalogs.get(key);
     if (existing) return existing.reading;
-    const signal = AbortSignal.any([this.catalogLifetime.signal, AbortSignal.timeout(CATALOG_MS)]);
-    const entry = { expires: Infinity };
-    entry.reading = readCatalog(this.host, workspace, signal).then((catalog) => {
+    const entry = { expires: Infinity, agent: agent?.key, controller: new AbortController() };
+    const signal = AbortSignal.any([this.catalogLifetime.signal, entry.controller.signal, AbortSignal.timeout(CATALOG_MS)]);
+    entry.reading = readCatalog(this.host, workspace, signal, agent?.pubkey).then((catalog) => {
       entry.expires = Date.now() + CATALOG_FRESH_MS;
       return catalog;
     }, (error) => {
-      this.catalogs.delete(workspace);
+      if (this.catalogs.get(key) === entry) this.catalogs.delete(key);
       if (error?.name === "TimeoutError") throw timedOut();
       if (error instanceof SparkleError || this.catalogLifetime.signal.aborted) throw error;
       throw new SparkleError("Buzz could not load Antigravity models. Check the CLI and retry.");
     });
-    this.catalogs.set(workspace, entry);
+    this.catalogs.set(key, entry);
     return entry.reading;
   }
 
@@ -1975,7 +1990,7 @@ class Runtime {
   async models(agent) {
     if (agent.protection) throw new SparkleError("Protected agents are unsupported.");
     const settings = config(agent.config);
-    const catalog = await this.catalog(settings.workspace.trim());
+    const catalog = await this.catalog(settings.workspace.trim(), agent);
     return {
       current: settings.model || catalog.current,
       models: catalog.models.map((model) => ({
@@ -2018,7 +2033,7 @@ class Runtime {
     return sessions.sort((a, b) => b.at - a.at);
   }
 
-  async readActivity(key, binding, signal) {
+  async readActivity(key, binding, signal, envAgent) {
     const controller = new AbortController();
     const admission = AbortSignal.any([signal, controller.signal]);
     const abortIfWorking = () => {
@@ -2038,7 +2053,7 @@ class Runtime {
     try {
       abortIfWorking();
       admission.throwIfAborted();
-      await acp.open(binding.cwd, admission);
+      await acp.open(binding.cwd, admission, { envAgent });
       const hello = await acp.request("initialize", ACP_HELLO, admission);
       if (hello?.protocolVersion !== 1 || !hello.agentCapabilities?.loadSession) {
         throw new SparkleError("Antigravity CLI does not support loading saved activity.");
@@ -2053,11 +2068,11 @@ class Runtime {
     }
   }
 
-  async readNativeActivity(key, signal) {
+  async readNativeActivity(key, signal, envAgent) {
     signal.throwIfAborted();
     if (this.isActive(key)) return this.liveActivity.get(key)?.view;
     const binding = savedBinding(this.storage.getItem(key));
-    if (binding) return this.readActivity(key, binding, signal);
+    if (binding) return this.readActivity(key, binding, signal, envAgent);
   }
 
   async run(delivery) {
@@ -2293,7 +2308,7 @@ class Runtime {
       entry.initializeMcp = turn.tool;
       void bridge.closed.then(() => this.loseEntry(entry, new SparkleError("The Buzz tool bridge closed. Try again.")));
       setup.throwIfAborted();
-      await acp.open(cwd, setup, { trackLate: track, makeRoom: { signal: setup } });
+      await acp.open(cwd, setup, { envAgent: inputs.envAgent, trackLate: track, makeRoom: { signal: setup } });
       void acp.exited.then(() => this.loseEntry(entry, acp.failure), () => this.loseEntry(entry, acp.failure));
       entry.capabilities = await initialize(acp, setup);
       entry.append = entry.capabilities._meta?.antigravity?.systemPrompt?.append === true;
@@ -2569,7 +2584,8 @@ class Runtime {
         standaloneText = await untilAbort(standaloneRead, signal);
         return standaloneText !== undefined && delivery.current?.() !== false;
       };
-      const inputs = { cwd, saved, definitions, fingerprint, reserved, renderStanding, beforeSession };
+      const inputs = { cwd, saved, definitions, fingerprint, reserved, renderStanding, beforeSession,
+        envAgent: delivery.agent.pubkey };
       for (let attempt = 0; ; attempt++) {
         try {
           admission.throwIfAborted();
@@ -2777,6 +2793,11 @@ class Runtime {
   }
 
   retire(agent) {
+    for (const [key, entry] of this.catalogs) {
+      if (entry.agent !== agent) continue;
+      this.catalogs.delete(key);
+      entry.controller.abort(stopReason());
+    }
     if (this.settingsDrafts.delete(agent)) this.changed();
     const current = this.retiring.get(agent);
     if (current) return current;
@@ -2988,11 +3009,11 @@ function activityComponent({ createElement: h, useEffect, useId, useMemo, useRef
       }, paragraph("Turn " + turn), items.map((item) => h(Entry, { key: item.id, item })))));
   }
 
-  function SavedActivity({ storageKey, binding }) {
+  function SavedActivity({ storageKey, binding, envAgent }) {
     const [read, setRead] = useState();
     useEffect(() => {
       const controller = new AbortController();
-      void runtime.readActivity(storageKey, binding, controller.signal).then(
+      void runtime.readActivity(storageKey, binding, controller.signal, envAgent).then(
         (transcript) => { if (!controller.signal.aborted) setRead({ transcript }); },
         () => { if (!controller.signal.aborted) setRead({ failed: true }); },
       );
@@ -3007,7 +3028,7 @@ function activityComponent({ createElement: h, useEffect, useId, useMemo, useRef
   function NativeActivity({ agent, selected, openConversation }) {
     const displayed = useRef();
     const read = async (signal) => {
-      const next = await runtime.readNativeActivity(selected.key, signal);
+      const next = await runtime.readNativeActivity(selected.key, signal, agent.pubkey);
       signal.throwIfAborted();
       const previous = displayed.current;
       if (!next) return previous;
@@ -3160,6 +3181,7 @@ function activityComponent({ createElement: h, useEffect, useId, useMemo, useRef
     else if (selected?.working) content = h("div", { style: stack },
       paragraph("Sparkle is working…", "status"), live?.items.length > 0 && h(Entries, { transcript: live }));
     else if (selected?.binding) content = h(SavedActivity, {
+      envAgent: agent.pubkey,
       key: JSON.stringify([selected.key, selected.stored]), storageKey: selected.key, binding: selected.binding,
     });
     else content = paragraph(ambiguous && !chosen
@@ -3191,7 +3213,7 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
     type: "button", className: "buzz-button", "data-size": "sm", ...props,
   }, h("span", { className: "buzz-button-label" }, text));
 
-  function Fields({ value, onChange, disabled, discoveryDisabled, section, harnessControl }) {
+  function Fields({ value, onChange, disabled, discoveryDisabled, section, harnessControl, agent }) {
     const id = useId();
     const identity = section !== "runtime";
     const execution = section !== "identity";
@@ -3202,14 +3224,14 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
       if (!identity || !workspace || discoveryDisabled) return;
       let current = true;
       const timer = setTimeout(() => {
-        void runtime.catalog(workspace).then((catalog) => {
+        void runtime.catalog(workspace, agent).then((catalog) => {
           if (current) setCatalogState({ workspace, revision, catalog });
         }, (error) => {
           if (current) setCatalogState({ workspace, revision, error: error.message });
         });
       }, 250);
       return () => { current = false; clearTimeout(timer); };
-    }, [identity, workspace, revision, discoveryDisabled]);
+    }, [identity, workspace, revision, discoveryDisabled, agent?.key, agent?.pubkey]);
     const result = catalogState?.workspace === workspace && catalogState.revision === revision ? catalogState : null;
     const { catalog, error } = result ?? {};
     const loading = Boolean(workspace && !discoveryDisabled && !result);
@@ -3348,6 +3370,8 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
       },
     },
     h(Fields, {
+      // A pending harness switch still belongs to the previous plugin.
+      agent: settingsHost?.pendingSave ? undefined : agent,
       value, section: settingsSection,
       harnessControl: settingsSection !== "runtime" ? settingsHost?.typeControl?.(dirty) : undefined,
       onChange: (next) => {
