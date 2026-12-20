@@ -2243,7 +2243,10 @@ class Runtime {
       ]);
       const [catalog, instructions] = await untilAbort(Promise.all([
         tool({ jsonrpc: "2.0", id: 0, method: "tools/list" }),
-        this.kit.systemPrompt(delivery, { scope: settings.scope, cwd, instructions: settings.instructions }),
+        this.kit.systemPrompt(delivery, {
+          scope: settings.scope, cwd, instructions: settings.instructions,
+          ...(conversation && { conversation }),
+        }),
       ]), admission);
       if (!Array.isArray(catalog?.result?.tools)) throw new SparkleError("Buzz could not list this turn's tools.");
       const bridgeTools = buzzCatalog(catalog.result.tools);

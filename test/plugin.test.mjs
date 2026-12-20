@@ -365,12 +365,12 @@ function fixture(t, options = {}) {
       conversationReads: options.conversationReads,
       register: (spec) => { registration = spec; },
       harness: {
-        conversation: async (delivery, scope) => options.unadmitted ? undefined : {
+        conversation: async (delivery, scope) => options.unadmitted ? undefined : options.conversation ?? {
           channel: delivery.channel ?? "test-channel",
           key: scope === "thread" && delivery.root && !delivery.dm ? `${delivery.channel ?? "test-channel"}/${delivery.root}` : delivery.channel ?? "test-channel",
           where: "#test-channel", route: delivery.root,
         },
-        systemPrompt: async (delivery, { instructions }) => `System: ${instructions}${delivery.standing ?? ""}`,
+        systemPrompt: options.systemPrompt ?? (async (delivery, { instructions }) => `System: ${instructions}${delivery.standing ?? ""}`),
         turnPrompt: async (delivery, _conversation, { cursor }) => {
           await options.beforePrompt?.(delivery);
           const text = delivery.promptText ?? `${await delivery.wakeText?.() ?? `Incoming ${delivery.number}`}; saved ${cursor ?? "none"}`;
@@ -3865,6 +3865,51 @@ test("a conversation-targeted wake retains its default destination and saved cur
   remote.finish();
   await targeted.done;
   assert.deepEqual(f.replies, [{ text: "Targeted report", via: "mcp" }]);
+});
+
+test("systemPrompt receives the admitted conversation on run and no conversation property on runOnce", async (t) => {
+  const conversation = { channel: "alpha", root: "one", key: "alpha/one", where: "#alpha" };
+  const calls = [];
+  const f = fixture(t, {
+    conversation,
+    systemPrompt: async (_, options) => {
+      calls.push(options);
+      return "System";
+    },
+    onPrompt: (prompt) => prompt.finish(),
+  });
+  const input = { channel: "alpha", root: "one" };
+  await (await f.start(input)).done;
+  await f.startOnce({ input });
+  assert.equal(calls.length, 2);
+  assert.equal(Object.hasOwn(calls[1], "conversation"), false);
+  assert.strictEqual(calls[0].conversation, conversation);
+});
+
+test("systemPrompt reuses a warm session until conversation instructions change, then resumes it", async (t) => {
+  const f = fixture(t, {
+    append: true,
+    systemPrompt: async (delivery, { conversation }) => conversation ? `${conversation.key} ${delivery.standing}` : "Scope only",
+    onPrompt: (prompt) => prompt.finish(),
+  });
+  const run = async (standing) => (await f.start({ root: "one", standing })).done;
+  await run("First");
+  await run("First");
+  assert.equal(f.processes.length, 1);
+  assert.equal(f.messages.some(({ method }) => method === "session/load"), false);
+  await run("Updated");
+  const opens = f.messages.filter(({ method }) => ["session/new", "session/load"].includes(method));
+  assert.deepEqual(opens.map(({ method }) => method), ["session/new", "session/load"]);
+  assert.match(opens[0].params._meta.antigravity.systemPrompt.append, /test-channel\/one First/);
+  assert.match(opens[1].params._meta.antigravity.systemPrompt.append, /test-channel\/one Updated/);
+  assert.equal(opens[1].params.sessionId, f.prompts[0].params.sessionId);
+  assert.match(f.prompts[2].params.prompt[0].text, /saved cursor-2/);
+});
+
+test("systemPrompt on older hosts can ignore conversation and keep instructions in the prompt", async (t) => {
+  const f = fixture(t, { onPrompt: (prompt) => prompt.finish() });
+  await (await f.start({ root: "one", standing: "Legacy instructions" })).done;
+  assert.match(f.prompts[0].params.prompt[0].text, /Legacy instructions/);
 });
 
 test("puts standing instructions in ACP metadata, reloads changed text, and loads legacy bindings", async (t) => {
