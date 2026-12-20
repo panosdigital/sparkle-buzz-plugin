@@ -270,7 +270,9 @@ function fixture(t, options = {}) {
           if (method === "initialize") return respond(options.capabilities ?? manifest);
           if (method === "session/new" || method === "session/load") {
             if (method === "session/load" && options.loadFails) return emit({ id, error: { code: -32602, message: "Fixture load rejection" } });
-            if (options.authError) return emit({ id, error: { code: -32000, message: "Authentication required PRIVATE" } });
+            if (options.authError || (method === "session/load" && options.loadAuthError)) {
+              return emit({ id, error: { code: -32000, message: "Authentication required PRIVATE" } });
+            }
             if (method === "session/load") {
               mode = sessionModes.get(params.sessionId) ?? mode;
               if (options.loadPicks) ({ model, effort } = options.loadPicks);
@@ -3954,8 +3956,20 @@ test("signed-out setup preserves Stop, stale wakes and older hosts without a sub
   }
 });
 
+test("agy wraps a plain HTTP 401 as a streamed provider diagnostic", async (t) => {
+  const f = fixture(t, { onPrompt(remote) {
+    remote.chunk("⚠ agent executor error: generating and executing: Error 401, " +
+      "Message: HTTP 401 Unauthorized, Status: 401 Unauthorized, Details: []");
+    remote.finish();
+  } });
+  const result = await (await f.start()).done;
+  assert.deepEqual(result, { ok: false, signedOut: true, error: f.replies[0].text });
+  assert.doesNotMatch(result.error, /401|Unauthorized/);
+});
+
 test("signed-out executor detection excludes competing statuses and tool errors", async (t) => {
   for (const detail of ["Error 400", "Error 500", "Error 401, Status: RESOURCE_EXHAUSTED",
+    "Error 401, Message: tools/call failed",
     "Error 401, Message: tool failed", "Error 401, Message: rate limit", "Error 401, Message: transport lost"]) {
     const f = fixture(t, { onPrompt(remote) {
       remote.chunk("⚠ agent executor error: generating and executing: " + detail + " PRIVATE");
@@ -3966,6 +3980,35 @@ test("signed-out executor detection excludes competing statuses and tool errors"
   }
 });
 
+test("signed-out session/load cannot prime renewal from an unchanged session/new", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const options = { onPrompt: (remote) => remote.finish() };
+  const f = fixture(t, options);
+  await (await f.start()).done;
+  await f.reload();
+  options.loadAuthError = true;
+  assert.equal((await (await f.start()).done).signedOut, true);
+  let renewals = 0;
+  const off = f.registration.credentialsRenewed(() => renewals++);
+  await new Promise(setImmediate);
+  assert.equal(renewals, 0);
+  assert.equal((await (await f.start()).done).signedOut, true);
+  async function poll() {
+    t.mock.timers.tick(60_000);
+    await new Promise(setImmediate);
+  }
+  await poll();
+  assert.equal(renewals, 0);
+  options.authError = true;
+  await poll();
+  assert.equal(renewals, 0);
+  options.authError = options.loadAuthError = false;
+  await poll();
+  await poll();
+  assert.equal(renewals, 1);
+  off();
+});
+
 test("signed-out recovery closes idle sessions before notifying and ignores historical 401s", async (t) => {
   const warning = "⚠ agent executor error: generating and executing: Error 401, Message: PRIVATE";
   const options = { history: [textChunk(warning)], onPrompt: (remote) => remote.finish() };
@@ -3974,7 +4017,7 @@ test("signed-out recovery closes idle sessions before notifying and ignores hist
   await turn.done;
   await f.reload();
   options.authError = true;
-  assert.equal((await (await f.start({ root: "one" })).done).signedOut, true);
+  assert.equal((await (await f.start({ root: "fresh" })).done).signedOut, true);
   options.authError = false;
   await (await f.start({ root: "two" })).done;
   const warm = f.processes.at(-1);

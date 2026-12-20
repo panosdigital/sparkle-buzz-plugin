@@ -77,7 +77,7 @@ class SparkleError extends Error {}
 class SignedOutError extends SparkleError {
   constructor(method) {
     super("Antigravity CLI needs working authentication. Sign in with agy login on the Mac running this agent, or configure a Gemini API key for Antigravity CLI, then retry.");
-    this.sessionRejected = method === "session/new" || method === "session/load";
+    this.newSessionRejected = method === "session/new";
   }
 }
 
@@ -116,7 +116,7 @@ function providerDetail(error, model) {
 function authenticationRequired(error, detail) {
   if (/\b(?:400|402|403|404|408|429|499|5\d\d)\b|quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
       /transport|network|connect|socket|timed? ?out|deadline|abort|cancel|econn|epipe|eof|fetch failed|broken pipe|stream closed|tls|proxy/.test(detail) ||
-      /permission|declined|denied|forbidden|\b(?:tool|mcp|write)\b|tool call|tool failure/.test(detail) ||
+      /permission|declined|denied|forbidden|\b(?:tools?|mcp|write)\b|tool call|tool failure/.test(detail) ||
       modelFailureText(detail)) return false;
   return error.code === -32000 || error.code === 401 ||
     /^(?:401|unauthenticated|auth ?required|authentication required)$/m.test(detail) ||
@@ -1956,13 +1956,15 @@ class Runtime {
         await acp.close();
       }
     } catch (error) {
-      if (!signal.aborted && revision === this.authRevision && error instanceof SignedOutError) this.sessionRejected = true;
+      if (!signal.aborted && revision === this.authRevision && error instanceof SignedOutError && error.newSessionRejected) {
+        this.newSessionRejected = true;
+      }
       return;
     }
-    // A configured but expired API key can still open a session. Only a
-    // rejected session followed by a working one proves a readiness change.
-    if (signal.aborted || revision !== this.authRevision || !this.sessionRejected) return;
-    this.sessionRejected = false;
+    // Both session/load and session/prompt can fail while session/new keeps
+    // succeeding. Compare the same operation on both sides of the transition.
+    if (signal.aborted || revision !== this.authRevision || !this.newSessionRejected) return;
+    this.newSessionRejected = false;
     this.invalidateWorkers();
     for (const listener of [...listeners]) {
       if (!listeners.has(listener)) continue;
@@ -2679,7 +2681,7 @@ class Runtime {
         : failure instanceof SparkleError ? failure : new SparkleError(`${NAME} could not finish this turn.`);
       if (safe instanceof SignedOutError) {
         this.authRevision = Symbol();
-        this.sessionRejected = safe.sessionRejected;
+        this.newSessionRejected = safe.newSessionRejected;
         this.invalidateWorkers();
       }
       if (conversation && !(safe instanceof CleanupError)) {
