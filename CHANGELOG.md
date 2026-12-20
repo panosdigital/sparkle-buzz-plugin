@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.1.3 — 2026-12-22
+
+- Usage refreshes faster by reusing verified Antigravity transcripts and links between sessions and their subagents.
+- Buzz now includes the active conversation in the system prompt for each turn. Standalone timers and watches stay independent of any conversation.
+- On Buzz Desktop [1.0.21](https://github.com/block/buzz-app/releases/tag/v1.0.21) (stable) and later, Sparkle reports when Antigravity is signed out, closes workers with expired credentials and tells Buzz when it can resume the turn after sign-in.
+
+Buzz Desktop [1.0.22-preview.4](https://github.com/block/buzz-app/releases/tag/v1.0.22-preview.4) adds two more features for Sparkle.
+
+- When Antigravity rejects an unavailable model, Buzz offers an inline model picker. Sparkle filters sensitive error details and explains how to switch models on older versions of Buzz.
+- When you’re waiting for a turn, Sparkle asks Buzz for room to start a worker. It releases idle Antigravity workers as Buzz approaches its shared process limit.
+
+`manifest.json` and host grants are unchanged from v0.1.2, so Buzz can update Sparkle without prompting for new permissions. [Install from Git](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.3/README.md#install-from-git) · [Update an existing installation](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.3/README.md#update)
+
 ## 0.1.2
 
 Buzz Desktop 1.0.22 is in preview ([1.0.22-preview.4](https://github.com/block/buzz-app/releases/tag/v1.0.22-preview.4)). [1.0.21](https://github.com/block/buzz-app/releases/tag/v1.0.21) remains the latest stable release.
