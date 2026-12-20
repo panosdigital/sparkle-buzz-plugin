@@ -596,9 +596,82 @@ test("imports as a one-file Buzz plugin and declares only the Antigravity ACP pr
   assert.equal(manifest.apiVersion, 1);
   assert.deepEqual(manifest.host, {
     files: true, mcp: true, processes: [
-      { id: "agy", program: "agy", args: ["acp", "--process-per-session"] },
+      { id: "agy", program: "agy", args: ["acp", "--process-per-session"], agentEnv: true },
     ],
   });
+});
+
+test("agent environment follows warm turns, standalone runs and retirement", async (t) => {
+  const starts = [];
+  const f = fixture(t, { admitSpawn: (options) => starts.push(options), onPrompt: (p) => p.finish() });
+  const a = { key: "community/a", pubkey: "a".repeat(64) };
+  const b = { key: "community/b", pubkey: "b".repeat(64) };
+  for (const agent of [a, b, a]) await (await f.start({ agent })).done;
+  assert.equal(starts.length, 2);
+  await f.registration.retire(a.key);
+  assert.deepEqual(f.processes.map((p) => p.closed), [true, false]);
+  await (await f.start({ agent: a })).done;
+  await f.startOnce({ input: { agent: b } });
+  assert.deepEqual(starts.map((s) => s.envAgent), [a.pubkey, b.pubkey, a.pubkey, b.pubkey]);
+  for (const start of starts) assert.deepEqual(start.secrets, ["agent-env"]);
+});
+
+test("agent environment scopes model discovery and retirement within one workspace", async (t) => {
+  const starts = [];
+  const f = fixture(t, { admitSpawn: (options) => starts.push(options) });
+  const a = { key: "community/a", pubkey: "a".repeat(64) };
+  const b = { key: "community/b", pubkey: "b".repeat(64) };
+  await Promise.all([a, b, a].map((agent) => f.registration.models(agent)));
+  await f.registration.retire(a.key);
+  await f.registration.models(b);
+  await f.registration.models(a);
+  assert.deepEqual(starts.map((s) => s.envAgent), [a.pubkey, b.pubkey, a.pubkey]);
+  for (const start of starts) assert.deepEqual(start.secrets, ["agent-env"]);
+});
+
+const secretRefusal = "That secret is not available to this process";
+test("agent environment retries only the legacy secret refusal and preserves room requests", async (t) => {
+  const starts = [];
+  const f = fixture(t, { admitSpawn(options) {
+    starts.push(options);
+    if (options.secrets) throw secretRefusal;
+  }, onPrompt: (p) => p.finish() });
+  await (await f.start({ agent: { key: "community/a", pubkey: "a".repeat(64) } })).done;
+  assert.equal(starts.length, 2);
+  assert.ok(starts[0].makeRoom);
+  assert.equal(starts[1].makeRoom, starts[0].makeRoom);
+  assert.ok(!("secrets" in starts[1]) && !("envAgent" in starts[1]));
+});
+
+test("agent environment refusal after cancellation cannot start a second process", async (t) => {
+  const lifetime = new AbortController();
+  const attempts = [];
+  const f = fixture(t, { admitSpawn(options) {
+    attempts.push(options);
+    lifetime.abort();
+    throw new Error(secretRefusal);
+  } });
+  assert.equal((await f.startOnce({ signal: lifetime.signal })).ok, false);
+  await new Promise(setImmediate);
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(attempts[0].secrets, ["agent-env"]);
+});
+
+test("agent environment never retries other host failures or exposes diagnostics", async (t) => {
+  let failure;
+  const attempts = [];
+  const f = fixture(t, { admitSpawn(options) {
+    attempts.push(options);
+    throw failure;
+  } });
+  for (failure of ["Too many processes are running", "ENOENT", secretRefusal + " private",
+    "That agent can't have environment variables of its own", new DOMException("cancelled", "AbortError")]) {
+    attempts.length = 0;
+    await assert.rejects(f.registration.models({}), failure === "Too many processes are running"
+      ? /Too many processes/ : /could not start Antigravity CLI/);
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(attempts[0].secrets, ["agent-env"]);
+  }
 });
 
 test("the directory listing uses the Sparkle name and subtitle", async () => {
@@ -4101,6 +4174,10 @@ test("credentialsRenewed observes sign-in only while subscribed and never reques
   await check(true);
   assert.equal(calls, 2);
   assert.ok(spawns.every((input) => !("makeRoom" in input)));
+  for (const input of spawns) {
+    assert.deepEqual(input.secrets, ["agent-env"]);
+    assert.ok(!("envAgent" in input));
+  }
   assert.ok(f.processes.every((p) => p.closed));
   off();
   const count = spawns.length;
