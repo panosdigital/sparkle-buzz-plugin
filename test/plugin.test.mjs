@@ -1139,6 +1139,8 @@ test("model picker excludes non-model options and conflicting provider failures"
     { rejectOption: "model", rpcError: true },
     { rejectOption: "model", rpcError: { code: -32603, message: "Session not found" } },
     { promptError: { code: -32603, message: "Invalid input", data: { model_not_found: false } } },
+    { promptError: { code: -32603, message: "Invalid model parameter: thought_level" } },
+    { promptError: { code: -32603, message: "Unsupported model configuration" } },
     { promptError: { code: -32603, message: "Service unavailable PRIVATE" } },
     ...[-32000, 429, "quota exceeded", "deadline exceeded", "timeout", "aborted", "transport error",
       "connection lost", "rate_limit_exceeded", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED"].flatMap((reason) => {
@@ -1202,6 +1204,51 @@ test("split executor diagnostics stay out of fallback text and live and saved Ac
     assert.doesNotMatch(JSON.stringify(transcript), /PRIVATE|⚠ agent/);
   }
   view.close();
+});
+
+test("ordinary warnings before executor failures survive live and replay without diagnostic text", async (t) => {
+  const warning = "⚠ Save your work.";
+  const text = warning + "\n⚠ agent executor error: generating and executing: Error 401, Message: PRIVATE";
+  for (let split = 0; split < text.length; split++) {
+    const view = nativeActivityView();
+    const history = [];
+    const replies = [];
+    const f = fixture(t, { ...view, history, onReplyOptions: (value) => replies.push(value) });
+    const turn = await f.start();
+    const remote = await f.waitForPrompt(0);
+    const props = { agent: turn.agent, conversation: { channelId: "test-channel" } };
+    view.open(sparkleActivity(f), props);
+    history.push(textChunk(remote.params.prompt[0].text, "user_message_chunk"));
+    for (const part of [text.slice(0, split), text.slice(split)].filter(Boolean)) {
+      remote.chunk(part);
+      history.push(textChunk(part));
+    }
+    const live = await view.panel().read(activitySignal());
+    remote.finish();
+    await assert.rejects(turn.done, /could not complete/);
+    assert.deepEqual(replies, [{ notifyOwner: true }]);
+    assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
+    view.close();
+    await f.reload();
+    view.open(sparkleActivity(f), props);
+    const saved = await view.panel().read(activitySignal());
+    for (const transcript of [live, saved]) {
+      assert.match(JSON.stringify(transcript), /Save your work/);
+      assert.doesNotMatch(JSON.stringify(transcript), /PRIVATE|executor error/);
+    }
+    view.close();
+  }
+});
+
+test("an ordinary warning split after its symbol retains preceding whitespace", async (t) => {
+  const f = fixture(t, { onPrompt(prompt) {
+    prompt.chunk("⚠ Note.");
+    prompt.chunk("\n⚠");
+    prompt.chunk(" Save your work.");
+    prompt.finish();
+  } });
+  await (await f.start()).done;
+  assert.deepEqual(f.replies, [{ via: "fallback", text: "⚠ Note.\n⚠ Save your work." }]);
 });
 
 test("a reply explaining the executor prefix remains ordinary text", async (t) => {

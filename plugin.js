@@ -102,6 +102,7 @@ function modelRejected(error, model) {
       /quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
       /timed? ?out|deadline|abort|cancel|transport|connect|network|socket|econn|epipe|eof|dns|fetch failed|service unavailable|broken pipe|stream closed|tls|proxy/.test(detail)) return false;
   const text = detail.replace(/['"`\\]/g, "");
+  if (/\bmodel[ :]+(?:parameters?|params?|config(?:uration)?s?|options?|settings?|arguments?|fields?|thought level|thinking level|mode)\b/.test(text)) return false;
   return /\bmodel(?:s?[/ ]<id>)? (?:is )?(?:unavailable|not (?:found|available|supported)|does not exist|unsupported)\b/.test(text) ||
     /\b(?:unknown|unsupported|invalid|unavailable|rejected) model\b|\bmodel (?:<id> )?(?:was )?rejected\b/.test(text);
 }
@@ -115,22 +116,25 @@ class AgentMessages {
     const kind = update?.sessionUpdate;
     if (kind === "user_message_chunk" || kind === "tool_call") this.flush();
     if (kind === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-      let text = update.content.text;
-      // Replayed text can combine a reply and a warning in one frame.
-      const marker = this.pending ? 0 : text.search(/^[ \t]*⚠/m);
-      if (marker >= 0) {
-        if (marker > 0) {
-          const before = text.slice(0, marker);
-          if (before.trim()) this.emit({ ...update, content: { ...update.content, text: before } });
-          text = text.slice(marker);
-        }
-        this.pending ??= update;
-        this.text = ((this.text ?? "") + text).slice(0, FRAME_LIMIT);
-        const start = this.text.trimStart();
-        const prefix = "⚠ agent executor error:";
-        if (!prefix.startsWith(start) && !start.startsWith(prefix)) this.flush();
+      const prefix = "⚠ agent executor error:";
+      if (this.pending && this.text.trimStart().startsWith(prefix)) {
+        this.text = (this.text + update.content.text).slice(0, FRAME_LIMIT);
         return;
       }
+      // Only a partial prefix can carry over here. An ordinary warning may
+      // share its frame with a later diagnostic or the start of one.
+      const text = (this.text ?? "") + update.content.text;
+      this.pending = this.text = undefined;
+      for (const match of text.matchAll(/^[ \t]*⚠/gm)) {
+        const index = match.index + match[0].length - 1;
+        if (!prefix.startsWith(text.slice(index, index + prefix.length))) continue;
+        const before = text.slice(0, index);
+        if (before.trim()) this.emit({ ...update, content: { ...update.content, text: before } });
+        this.pending = update;
+        this.text = before.trim() ? text.slice(index) : text;
+        return;
+      }
+      if (text !== update.content.text) update = { ...update, content: { ...update.content, text } };
     }
     this.emit(update);
   }
@@ -139,11 +143,10 @@ class AgentMessages {
     if (!this.pending) return;
     const { pending, text } = this;
     this.pending = this.text = undefined;
-    if (/^\s*⚠ agent executor error:\s*(?:generating and executing:|models?[/ :]|error\b|status:|rpc error:|\d{3}\b|auth|quota|rate limit|connection|transport|timeout)/i.test(text)) {
-      this.diagnostic = text;
-    } else {
-      this.emit({ ...pending, content: { ...pending.content, text } });
-    }
+    const marker = text.search(/^[ \t]*⚠ agent executor error:\s*(?:generating and executing:|models?[/ :]|error\b|status:|rpc error:|\d{3}\b|auth|quota|rate limit|connection|transport|timeout)/im);
+    if (marker >= 0) this.diagnostic = text.slice(marker);
+    const visible = marker < 0 ? text : text.slice(0, marker).trimEnd();
+    if (visible) this.emit({ ...pending, content: { ...pending.content, text: visible } });
   }
 
   finish() {
