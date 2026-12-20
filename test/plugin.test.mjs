@@ -292,6 +292,7 @@ function fixture(t, options = {}) {
             return respond({ sessionId: session, configOptions: configOptions(model, effort, mode) });
           }
           if (method === "session/set_config_option") {
+            if (options.rejectOption === params.configId) return emit({ id, error: options.rpcError });
             if (params.configId === "mode") {
               if (options.modeRejected) return emit({ id, error: { code: -32603, message: "PRIVATE MODE ERROR" } });
               if (!options.modeIgnored) mode = params.value;
@@ -301,7 +302,7 @@ function fixture(t, options = {}) {
                 effort = "low";
               }
             } else if (params.configId === "model") {
-              model = params.value;
+              if (!options.ignoreModel) model = params.value;
               if (model === "gemini-default" && effort === "xhigh") effort = "low";
             } else {
               assert.equal(params.configId, "thinking-id");
@@ -319,6 +320,7 @@ function fixture(t, options = {}) {
             });
           }
           if (method === "session/prompt") {
+            if (options.promptError) return emit({ id, error: options.promptError });
             const request = async (name, args) => bridge.handler({ id: 77, method: "tools/call", params: { name, arguments: args } });
             const remote = {
               params, model, effort: model === "gpt-oss-test" ? undefined : effort, activeMode: mode, update, ask,
@@ -404,7 +406,9 @@ function fixture(t, options = {}) {
           }
           return { result: {} };
         },
-        reply: async (agent, conversation, text, { notifyOwner } = {}) => {
+        reply: async (agent, conversation, text, replyOptions = {}) => {
+          options.onReplyOptions?.(replyOptions);
+          const { notifyOwner } = replyOptions;
           options.onReply?.({ agent, conversation, notifyOwner });
           replies.push({ text, via: notifyOwner ? "error" : "fallback" });
         },
@@ -1096,6 +1100,82 @@ test("discovers per-model thinking and applies composer picks to only one resume
   assert.deepEqual(f.registration.readModelSettings(config), {
     model: { source: "configured", value: "claude-test" }, effort: { source: "configured", value: "high" },
   });
+});
+
+test("model picker reports the failed selection and leaves actionable text for older hosts", async (t) => {
+  const config = { model: "gemini-test" };
+  const rpcError = { code: -32602, message: "Invalid model PRIVATE" };
+  const rejected = { rejectOption: "model", rpcError };
+  for (const [options, input, expected] of [
+    [{}, { config: { model: "retired" } }, "retired"],
+    [{}, { config, model: "x".repeat(200) }, "x".repeat(200)],
+    [{}, { model: "x".repeat(201) }],
+    [{}, { model: "   " }],
+    [rejected, { config }, config.model],
+    [rejected, { config, model: "claude-test" }, config.model],
+    [{ ignoreModel: true }, { model: "claude-test" }, "claude-test"],
+    [{ promptError: { code: -32603, message: "Model 'claude-test' does not exist PRIVATE" } },
+      { config, model: "claude-test" }, "claude-test"],
+    [{ promptError: { code: -32603, data: { code: "MODEL_NOT_FOUND" } } }, { config }, config.model],
+  ]) {
+    const replies = [];
+    const f = fixture(t, { ...options, onReplyOptions: (value) => replies.push(value) });
+    await assert.rejects((await f.start(input)).done, /selected model is unavailable/);
+    assert.deepEqual(replies, [{ notifyOwner: true, ...(expected && { modelUnavailable: expected }) }]);
+    assert.match(f.replies[0].text, /Identity.*composer/);
+    assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
+  }
+});
+
+test("model picker excludes non-model options and conflicting provider failures", async (t) => {
+  const input = { config: { model: "gemini-test", effort: "high" } };
+  const unavailable = { code: -32603, message: "Model unavailable PRIVATE" };
+  for (const options of [
+    { rejectOption: "mode", rpcError: unavailable },
+    { rejectOption: "thinking-id", rpcError: unavailable },
+    { promptError: { code: -32603, message: "Service unavailable PRIVATE" } },
+    ...[-32000, 429, "quota exceeded", "deadline exceeded", "timeout", "aborted", "transport error",
+      "connection lost", "rate_limit_exceeded", "UNAUTHENTICATED", "RESOURCE_EXHAUSTED"].flatMap((reason) => {
+      const error = typeof reason === "number" ? { ...unavailable, code: reason }
+        : { ...unavailable, data: { error: { status: reason } } };
+      return [{ promptError: error }, { rejectOption: "model", rpcError: error }];
+    }),
+  ]) {
+    const replies = [];
+    const f = fixture(t, { ...options, onReplyOptions: (value) => replies.push(value) });
+    await assert.rejects((await f.start(input)).done, (error) => {
+      assert.doesNotMatch(error.message, /PRIVATE|selected model is unavailable/);
+      if (options.rpcError?.code === -32000) assert.match(error.message, /authentication/);
+      return true;
+    });
+    assert.deepEqual(replies, [{ notifyOwner: true }]);
+    assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
+  }
+});
+
+test("model picker handles agy executor warnings followed by end_turn without publishing diagnostics", async (t) => {
+  for (const [status, tagged] of [["NOT_FOUND", true], ["RESOURCE_EXHAUSTED", false]]) {
+    const replies = [];
+    const f = fixture(t, {
+      onReplyOptions: (value) => replies.push(value),
+      onPrompt(prompt) {
+        prompt.chunk("\n⚠ agent executor error: generating and executing: Error 404, Message: " +
+          `models/gemini-test is not found for API version v1beta, Status: ${status}, Details: PRIVATE\n`);
+        prompt.finish();
+      },
+    });
+    await assert.rejects((await f.start({ model: "gemini-test" })).done, /unavailable|could not complete/);
+    assert.deepEqual(replies, [{ notifyOwner: true, ...(tagged && { modelUnavailable: "gemini-test" }) }]);
+    assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
+  }
+});
+
+test("model picker never posts a standalone failure", async (t) => {
+  const f = fixture(t);
+  const result = await f.startOnce({ input: { config: { model: "retired" } } });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Identity/);
+  assert.deepEqual(f.replies, []);
 });
 
 test("preserves the provider default and rejects unavailable saved or override IDs before prompting", async (t) => {

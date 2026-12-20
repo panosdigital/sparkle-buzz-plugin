@@ -73,6 +73,28 @@ const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_o
 const CANCELLED_PERMISSION = { outcome: "cancelled" };
 
 class SparkleError extends Error {}
+class ModelUnavailableError extends SparkleError {
+  constructor(model) {
+    super("The selected model is unavailable. Choose another model in Identity or change the composer override, then retry.");
+    const id = typeof model === "string" && model.trim();
+    if (id && id.length <= 200) this.modelUnavailable = id;
+  }
+}
+
+function modelRejected(error, selecting, model) {
+  // Provider failures can be nested in ACP data or embedded in the message.
+  // Use them only for classification. Only the local selection can supply a tag.
+  const detail = JSON.stringify(error).replace(/[_-]/g, " ").toLowerCase();
+  if (/\b(?:401|402|403|408|429|499|50[0234]|32000)\b|auth|credential|api ?key|sign ?in|login|permission|forbidden|access denied|token expired/.test(detail) ||
+      /quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
+      /timed? ?out|deadline|abort|cancel|transport|connect|network|socket|econn|epipe|eof|dns|fetch failed|service unavailable|broken pipe|stream closed|tls|proxy/.test(detail)) return false;
+  if (selecting) return true;
+  // A prompt can fail for many reasons. Require an explicit model failure.
+  const normalized = typeof model === "string" && model.replace(/[_-]/g, " ").toLowerCase();
+  const text = normalized ? detail.replaceAll(normalized, "<id>").replace(/['"`\\]/g, "") : detail;
+  return /\bmodel(?:s?[/ ]<id>)? (?:is )?(?:unavailable|not (?:found|available|supported)|does not exist|unsupported)\b/.test(text) ||
+    /\b(?:unknown|unsupported|invalid) model\b/.test(text);
+}
 class CleanupError extends SparkleError {}
 class CapacityError extends SparkleError {}
 class SetupConnectionError extends Error {
@@ -207,17 +229,18 @@ class Acp {
 
   get promptPending() { return this.calls.has(this.promptId); }
 
-  rpcError(method, error, option) {
+  rpcError(method, error, { label, model } = {}) {
     // Antigravity uses -32000 for authRequired. Avoid surfacing provider messages,
     // which can contain account details, settings or credentials.
-    if (error.code === -32000 && ["session/new", "session/load", "session/prompt"].includes(method)) {
+    if (error.code === -32000 && ["session/new", "session/load", "session/prompt", "session/set_config_option"].includes(method)) {
       return new SparkleError("Antigravity CLI needs working authentication. Sign in with agy on the Mac running this agent, or configure a Gemini API key for Antigravity CLI, then retry.");
     }
     if (method === "session/load") {
       return new SparkleError("Antigravity CLI could not load the saved session. Retry, or choose New session to start fresh.");
     }
+    if (model && modelRejected(error, label === "model", model)) return new ModelUnavailableError(model);
     if (method === "session/set_config_option") {
-      return new SparkleError(`Antigravity CLI could not select the ${option}. Refresh the choices and retry.`);
+      return new SparkleError(`Antigravity CLI could not select the ${label}. Refresh the choices and retry.`);
     }
     return new SparkleError(`Antigravity CLI could not complete ${method}. Check the CLI and retry.`);
   }
@@ -338,9 +361,10 @@ async function setSelection(acp, sessionId, option, value, signal) {
   }[option.category];
   const result = await acp.request("session/set_config_option", {
     sessionId, configId: option.id, value,
-  }, signal, SETUP_MS, label);
+  }, signal, SETUP_MS, { label, model: option.category === "model" ? value : undefined });
   const options = result?.configOptions;
   if (selection(options, option.category)?.current !== value) {
+    if (option.category === "model") throw new ModelUnavailableError(value);
     throw new SparkleError(`Antigravity CLI did not apply the selected ${label}. Refresh the choices and retry.`);
   }
   return options;
@@ -2154,7 +2178,7 @@ class Runtime {
     const chooseModel = async (model) => {
       const available = modelSelection(entry.options);
       if (!available.choices.some(({ id }) => id === model)) {
-        throw new SparkleError("The selected model is unavailable. Choose an available model in Identity or the composer.");
+        throw new ModelUnavailableError(model);
       }
       if (available.current !== model) await setSelection(acp, id, available, model, signal);
     };
@@ -2179,6 +2203,7 @@ class Runtime {
     } else if (!delivery.model && delivery.synced?.effort) {
       throw new SparkleError("The synced thinking level is unavailable for this model on this device. Choose an available Thinking level in Identity.");
     }
+    return model;
   }
 
   async turn(delivery, settings, job, {
@@ -2186,10 +2211,10 @@ class Runtime {
   }) {
     const { key } = job;
     const admission = deadline ? AbortSignal.any([deadline, stopSignal]) : stopSignal;
-    let entry, activeTurn, prompt, finalCall, standing, routes, saved, promptStop;
+    let entry, activeTurn, prompt, finalCall, standing, routes, saved, promptStop, model;
     let started = false, seen = false, posted = false, finalFailed = false, finalPending = false;
     let accepting = false, completed = false, failed = false, permissionDeclined = false, background = false;
-    let replyText = "";
+    let replyText = "", executorError;
     const downloads = new Set();
     const acceptsTools = (current) => current.turn === activeTurn && accepting && !current.retired &&
       !current.lost.signal.aborted && !posted && !finalPending && !stopSignal.aborted && delivery.current?.() !== false;
@@ -2334,6 +2359,13 @@ class Runtime {
         },
         update: (update, current) => {
           if (stopSignal.aborted) return;
+          // agy 1.6.1 can report a provider failure as text followed by end_turn.
+          // Keep the diagnostic out of both Activity and the fallback reply.
+          if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" &&
+              typeof update.content.text === "string" && update.content.text.trimStart().startsWith("⚠ agent executor error:")) {
+            if (accepting) executorError = current.acp.rpcError("session/prompt", { message: update.content.text }, { model });
+            return;
+          }
           if (current.transcript?.record(update, accepting ? current.name : undefined) && !this.nativeActivity) {
             this.activityChanged();
           }
@@ -2381,7 +2413,7 @@ class Runtime {
           } else entry = await this.openEntry(job, turn, inputs, admission);
           if (!entry) return;
           const setup = AbortSignal.any([admission, entry.lost.signal]);
-          await this.choose(entry, delivery, settings, setup);
+          model = await this.choose(entry, delivery, settings, setup);
           if (conversation && !prompt) {
             // The kit consumes queued notes while preparing the prompt. Keep
             // preparation in this lane through Stop so restore runs before a
@@ -2441,10 +2473,11 @@ class Runtime {
       } else entry.transcript?.startTurn();
       accepting = started = true;
       delivery.accepted?.();
-      const result = await entry.acp.request("session/prompt", { sessionId: entry.id, prompt: [{ type: "text", text }] }, signal, TURN_MS);
+      const result = await entry.acp.request("session/prompt", { sessionId: entry.id, prompt: [{ type: "text", text }] }, signal, TURN_MS, { model });
       accepting = false;
       signal.throwIfAborted();
       promptStop = result?.stopReason;
+      if (promptStop === "end_turn" && executorError) throw executorError;
       completed = promptStop === "end_turn";
       if (completed) markSeen();
       await waitForFinal(finalCall, stopSignal);
@@ -2465,7 +2498,10 @@ class Runtime {
       const safe = !started && admission.reason?.name === "TimeoutError" ? timedOut()
         : failure instanceof SparkleError ? failure : new SparkleError(`${NAME} could not finish this turn.`);
       if (conversation && !(safe instanceof CleanupError)) {
-        await this.kit.reply(delivery.agent, conversation, safe.message, { notifyOwner: true }).catch(() => {});
+        await this.kit.reply(delivery.agent, conversation, safe.message, {
+          notifyOwner: true,
+          ...(safe.modelUnavailable && { modelUnavailable: safe.modelUnavailable }),
+        }).catch(() => {});
       }
       throw safe;
     } finally {
