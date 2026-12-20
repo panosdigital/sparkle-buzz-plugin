@@ -74,6 +74,13 @@ const PERMISSION_OPTION_KINDS = new Set(["allow_once", "allow_always", "reject_o
 const CANCELLED_PERMISSION = { outcome: "cancelled" };
 
 class SparkleError extends Error {}
+class SignedOutError extends SparkleError {
+  constructor(method) {
+    super("Antigravity CLI needs working authentication. Sign in with agy login on the Mac running this agent, or configure a Gemini API key for Antigravity CLI, then retry.");
+    this.sessionRejected = method === "session/new" || method === "session/load";
+  }
+}
+
 class ModelUnavailableError extends SparkleError {
   constructor(model) {
     super("The selected model is unavailable. Choose another model in Identity or change the composer override, then retry.");
@@ -82,14 +89,19 @@ class ModelUnavailableError extends SparkleError {
   }
 }
 
-function modelRejected(error, model) {
+function undelivered(delivery) {
+  delivery.ignored?.();
+  return { ok: true, undelivered: true };
+}
+
+function providerDetail(error, model) {
   // Only provider error fields carry evidence. Request IDs and metadata keys
   // can look like status codes or model failures.
   const fields = [];
   function collect(value, depth, key) {
     if (depth > 6) return;
     if (typeof value === "string") {
-      fields.push(["message", "error", "data"].includes(key) ? value.replaceAll(model, "<id>") : value);
+      fields.push(model && ["message", "error", "data"].includes(key) ? value.replaceAll(model, "<id>") : value);
     } else if (record(value)) {
       for (const field of ["code", "status", "statusCode", "httpStatus", "type", "reason", "message", "error", "data", "cause"]) {
         if (typeof value[field] === "number") fields.push(String(value[field]));
@@ -98,10 +110,27 @@ function modelRejected(error, model) {
     }
   }
   collect(error, 0);
-  const detail = fields.join("\n").replace(/[_-]/g, " ").toLowerCase();
+  return fields.join("\n").replace(/[_-]/g, " ").toLowerCase();
+}
+
+function authenticationRequired(error, detail) {
+  if (/\b(?:400|402|403|404|408|429|499|5\d\d)\b|quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
+      /transport|network|connect|socket|timed? ?out|deadline|abort|cancel|econn|epipe|eof|fetch failed|broken pipe|stream closed|tls|proxy/.test(detail) ||
+      /permission|declined|denied|forbidden|\b(?:tool|mcp|write)\b|tool call|tool failure/.test(detail) ||
+      modelFailureText(detail)) return false;
+  return error.code === -32000 || error.code === 401 ||
+    /^(?:401|unauthenticated|auth ?required|authentication required)$/m.test(detail) ||
+    /^⚠ agent executor error:\s*(?:generating and executing:\s*)?(?:(?:error |http |status:\s*)?401\b|auth(?:entication)? ?required\b|(?:rpc error: code = |status:\s*)?unauthenticated\b)/m.test(detail);
+}
+
+function modelRejected(detail) {
   if (/\b(?:401|402|403|408|429|499|50[0234]|32000)\b|auth|credential|api ?key|sign ?in|login|permission|forbidden|access denied|token expired/.test(detail) ||
       /quota|rate ?limit|resource ?exhausted|too many|throttl|billing|capacity|overload/.test(detail) ||
       /timed? ?out|deadline|abort|cancel|transport|connect|network|socket|econn|epipe|eof|dns|fetch failed|service unavailable|broken pipe|stream closed|tls|proxy/.test(detail)) return false;
+  return modelFailureText(detail);
+}
+
+function modelFailureText(detail) {
   const text = detail.replace(/['"`\\]/g, "");
   if (/\bmodel[ :]+(?:parameters?|params?|config(?:uration)?s?|options?|settings?|arguments?|fields?|thought level|thinking level|mode)\b/.test(text)) return false;
   return /\bmodel(?:s?[/ ]<id>)? (?:is )?(?:unavailable|not (?:found|available|supported)|does not exist|unsupported)\b/.test(text) ||
@@ -144,7 +173,7 @@ class AgentMessages {
     if (!this.pending) return;
     const { pending, text } = this;
     this.pending = this.text = undefined;
-    const marker = text.search(/^[ \t]*⚠ agent executor error:\s*(?:generating and executing:|models?[/ :]|error\b|status:|rpc error:|\d{3}\b|auth|quota|rate limit|connection|transport|timeout)/im);
+    const marker = text.search(/^[ \t]*⚠ agent executor error:\s*(?:generating and executing:|models?[/ :]|error\b|status:|rpc error:|\d{3}\b|auth|unauthenticated|http\b|quota|rate limit|connection|transport|timeout)/im);
     if (marker >= 0) this.diagnostic = text.slice(marker);
     const visible = marker < 0 ? text : text.slice(0, marker).trimEnd();
     if (visible) this.emit({ ...pending, content: { ...pending.content, text: visible } });
@@ -296,13 +325,15 @@ class Acp {
   rpcError(method, error, { label, model } = {}) {
     // Antigravity uses -32000 for authRequired. Avoid surfacing provider messages,
     // which can contain account details, settings or credentials.
-    if (error.code === -32000 && ["session/new", "session/load", "session/prompt", "session/set_config_option"].includes(method)) {
-      return new SparkleError("Antigravity CLI needs working authentication. Sign in with agy on the Mac running this agent, or configure a Gemini API key for Antigravity CLI, then retry.");
+    const detail = providerDetail(error, model);
+    if (["session/new", "session/load", "session/prompt", "session/set_config_option"].includes(method) &&
+        authenticationRequired(error, detail)) {
+      return new SignedOutError(method);
     }
     if (method === "session/load") {
       return new SparkleError("Antigravity CLI could not load the saved session. Retry, or choose New session to start fresh.");
     }
-    if (model && modelRejected(error, model)) return new ModelUnavailableError(model);
+    if (model && modelRejected(detail)) return new ModelUnavailableError(model);
     if (method === "session/set_config_option") {
       return new SparkleError(`Antigravity CLI could not select the ${label}. Refresh the choices and retry.`);
     }
@@ -1871,6 +1902,74 @@ class Runtime {
     return entry.reading;
   }
 
+  invalidateWorkers() {
+    // Let active turns finish, but never offer their processes for reuse.
+    for (const entry of this.warm.values()) {
+      if (entry.turn) this.forgetEntry(entry);
+      else void this.closeEntry(entry).catch(() => {});
+    }
+  }
+
+  credentialsRenewed(listener) {
+    if (this.disposed) return () => {};
+    if (!this.renewal) {
+      const controller = new AbortController();
+      const listeners = new Set();
+      let pending;
+      const check = () => {
+        if (controller.signal.aborted || pending) return;
+        pending = this.checkCredentials(controller.signal, listeners).finally(() => { pending = undefined; });
+      };
+      const timer = setInterval(check, 60_000);
+      timer.unref?.();
+      globalThis.window?.addEventListener("focus", check);
+      this.renewal = { listeners, check, stop: () => {
+        clearInterval(timer);
+        globalThis.window?.removeEventListener("focus", check);
+        listeners.clear();
+        controller.abort(stopReason());
+        this.renewal = undefined;
+        return pending;
+      } };
+    }
+    const watch = this.renewal;
+    watch.listeners.add(listener);
+    watch.check();
+    return () => {
+      if (watch.listeners.delete(listener) && !watch.listeners.size) void watch.stop();
+    };
+  }
+
+  async checkCredentials(lifetime, listeners) {
+    const signal = AbortSignal.any([lifetime, AbortSignal.timeout(CATALOG_MS)]);
+    const acp = new Acp(this.host, { permission: () => CANCELLED_PERMISSION, update: () => {} });
+    const revision = this.authRevision;
+    try {
+      try {
+        const cwd = await untilAbort(this.host.resolveDirectory("~/.buzz", { create: false }), signal);
+        signal.throwIfAborted();
+        await acp.open(cwd, signal);
+        await initialize(acp, signal);
+        const session = await acp.request("session/new", { cwd, mcpServers: [] }, signal);
+        if (typeof session?.sessionId !== "string" || !session.sessionId) return;
+      } finally {
+        await acp.close();
+      }
+    } catch (error) {
+      if (!signal.aborted && revision === this.authRevision && error instanceof SignedOutError) this.sessionRejected = true;
+      return;
+    }
+    // A configured but expired API key can still open a session. Only a
+    // rejected session followed by a working one proves a readiness change.
+    if (signal.aborted || revision !== this.authRevision || !this.sessionRejected) return;
+    this.sessionRejected = false;
+    this.invalidateWorkers();
+    for (const listener of [...listeners]) {
+      if (!listeners.has(listener)) continue;
+      try { listener(); } catch { console.warn("Sparkle credential listener failed."); }
+    }
+  }
+
   async models(agent) {
     if (agent.protection) throw new SparkleError("Protected agents are unsupported.");
     const settings = config(agent.config);
@@ -1963,7 +2062,10 @@ class Runtime {
     if (delivery.agent.protection) throw new SparkleError(`${NAME} does not support protected agents.`);
     const settings = config(delivery.config);
     const conversation = await this.kit.conversation(delivery, settings.scope);
-    if (!conversation || delivery.current?.() === false) { delivery.ignored?.(); return; }
+    if (!conversation || delivery.current?.() === false) {
+      delivery.workingUntil(Promise.resolve(undelivered(delivery)));
+      return;
+    }
     delivery.signal.throwIfAborted();
     const agent = delivery.agent.key;
     if (this.disposed || this.retiring.has(agent)) throw stopReason();
@@ -1975,20 +2077,23 @@ class Runtime {
     job.done = (previous ?? Promise.resolve()).catch(() => {}).then(async () => {
       const signal = job.controller.signal;
       signal.throwIfAborted();
-      if (delivery.current?.() === false) { delivery.ignored?.(); return; }
+      if (delivery.current?.() === false) return undelivered(delivery);
       if ([...this.jobs].some((other) => other.key === key && other.shutdown)) {
         throw new SparkleError("Antigravity CLI is still shutting down. Use Stop to retry.");
       }
       // Time spent waiting behind another turn does not count against setup.
       const deadline = previous ? AbortSignal.timeout(SETUP_MS) : delivery.signal;
-      return this.turn(delivery, settings, job, { conversation, deadline, published });
+      return await this.turn(delivery, settings, job, { conversation, deadline, published }) ?? { ok: true };
     }).catch(async (error) => {
       // The activity hold may already have settled on a final Buzz reply.
       if (error instanceof CleanupError) {
         await this.kit.reply(delivery.agent, conversation, error.message, { notifyOwner: true }).catch(() => {});
         throw error;
       }
-      if (job.controller.signal.aborted && error?.name === "AbortError") return { ok: true, stopped: true };
+      if (job.controller.signal.aborted && (error?.name === "AbortError" || error instanceof SignedOutError)) {
+        return { ok: true, stopped: true };
+      }
+      if (error instanceof SignedOutError) return { ok: false, error: error.message, signedOut: true };
       throw error;
     }).finally(() => {
       if (!job.shutdown) this.jobs.delete(job);
@@ -2412,7 +2517,7 @@ class Runtime {
           }).then((response) => {
             if (response?.result && !response.result.isError && !response.error) {
               posted = true;
-              published?.();
+              published?.({ ok: true });
             } else finalFailed = true;
             return response;
           }, (error) => { finalFailed = true; throw error; }).finally(() => { finalPending = false; });
@@ -2470,7 +2575,7 @@ class Runtime {
             const closing = [...this.entries].filter((candidate) => candidate.key === key && candidate.retired);
             if (closing.length) await untilAbort(Promise.all(closing.map((candidate) => this.closeEntry(candidate))), admission);
           }
-          if (delivery.current?.() === false) { delivery.ignored?.(); return; }
+          if (delivery.current?.() === false) return undelivered(delivery);
           entry = this.warm.get(key);
           if (entry && (entry.cwd !== cwd || entry.fingerprint !== fingerprint ||
               entry.append && entry.standing !== renderStanding(entry.name))) {
@@ -2507,7 +2612,7 @@ class Runtime {
           entry = undefined;
         }
       }
-      if (delivery.current?.() === false) { delivery.ignored?.(); return; }
+      if (delivery.current?.() === false) return undelivered(delivery);
       const signal = AbortSignal.any([stopSignal, entry.lost.signal]);
       signal.throwIfAborted();
       const now = Date.now();
@@ -2523,7 +2628,7 @@ class Runtime {
         const recordingSignal = AbortSignal.any([admission, entry.lost.signal]);
         if (await untilAbort(recording, recordingSignal)) entry.usageRecordedDay = usageDay;
         recordingSignal.throwIfAborted();
-        if (delivery.current?.() === false) { delivery.ignored?.(); return; }
+        if (delivery.current?.() === false) return undelivered(delivery);
       }
       standing = renderStanding(entry.name);
       routes = CLIENT_APPROVAL_MODES.has(entry.approvalMode) ? entry.external.routes : "";
@@ -2568,9 +2673,15 @@ class Runtime {
       if (conversation && posted) return;
       failed = true;
       stopSignal.throwIfAborted();
+      if (!started && conversation && delivery.current?.() === false) return undelivered(delivery);
       const failure = entry?.lost.signal.reason ?? (error instanceof SetupConnectionError ? error.cause : error);
       const safe = !started && admission.reason?.name === "TimeoutError" ? timedOut()
         : failure instanceof SparkleError ? failure : new SparkleError(`${NAME} could not finish this turn.`);
+      if (safe instanceof SignedOutError) {
+        this.authRevision = Symbol();
+        this.sessionRejected = safe.sessionRejected;
+        this.invalidateWorkers();
+      }
       if (conversation && !(safe instanceof CleanupError)) {
         await this.kit.reply(delivery.agent, conversation, safe.message, {
           notifyOwner: true,
@@ -2674,10 +2785,11 @@ class Runtime {
 
   async dispose() {
     this.disposed = true;
+    const probe = this.renewal?.stop();
     this.changed();
     this.catalogLifetime.abort(stopReason());
     const discovery = [...this.catalogs.values()].map(({ reading }) => reading);
-    const [drained] = await Promise.allSettled([this.drain(() => true), ...this.retiring.values(), ...discovery]);
+    const [drained] = await Promise.allSettled([this.drain(() => true), ...this.retiring.values(), ...discovery, probe]);
     if (drained.status === "rejected") throw drained.reason;
   }
 }
@@ -3320,6 +3432,7 @@ export function apply(ctx) {
     ],
     timeoutMs: SETUP_MS,
     resumes: true,
+    credentialsRenewed: (listener) => runtime.credentialsRenewed(listener),
     supportsGuardedWake: true,
     protectionUnavailable: `${NAME} does not implement protected-agent containment.`,
     usage: usageReader(host, runtime, agents),

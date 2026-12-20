@@ -270,7 +270,7 @@ function fixture(t, options = {}) {
           if (method === "initialize") return respond(options.capabilities ?? manifest);
           if (method === "session/new" || method === "session/load") {
             if (method === "session/load" && options.loadFails) return emit({ id, error: { code: -32602, message: "Fixture load rejection" } });
-            if (options.authError) return emit({ id, error: { code: -32000, message: "PRIVATE KEY VALUE" } });
+            if (options.authError) return emit({ id, error: { code: -32000, message: "Authentication required PRIVATE" } });
             if (method === "session/load") {
               mode = sessionModes.get(params.sessionId) ?? mode;
               if (options.loadPicks) ({ model, effort } = options.loadPicks);
@@ -1155,7 +1155,6 @@ test("model picker excludes non-model options and conflicting provider failures"
     const f = fixture(t, { ...options, onReplyOptions: (value) => replies.push(value) });
     await assert.rejects((await f.start(input)).done, (error) => {
       assert.doesNotMatch(error.message, /PRIVATE|selected model is unavailable/);
-      if (options.rpcError?.code === -32000) assert.match(error.message, /authentication/);
       return true;
     });
     assert.deepEqual(replies, [{ notifyOwner: true }]);
@@ -1227,7 +1226,7 @@ test("ordinary warnings before executor failures survive live and replay without
     }
     const live = await view.panel().read(activitySignal());
     remote.finish();
-    await assert.rejects(turn.done, /could not complete/);
+    assert.deepEqual(await turn.done, { ok: false, signedOut: true, error: f.replies[0].text });
     assert.deepEqual(replies, [{ notifyOwner: true }]);
     assert.doesNotMatch(f.replies[0].text, /PRIVATE/);
     view.close();
@@ -3620,6 +3619,7 @@ test("a queued follow-up must still be eligible when its prompt is ready", { tim
   release.resolve();
   await Promise.all([first.done, second.done]);
   assert.ok(second.wasIgnored);
+  assert.deepEqual(await second.done, { ok: true, undelivered: true });
   assert.equal(second.acceptedCount, undefined);
   assert.equal(f.prompts.length, 1);
   assert.equal(f.restored(), 1);
@@ -3885,11 +3885,193 @@ test("New session clears this thread's history binding and preserves other threa
 test("reports missing authentication without putting provider details in Buzz", { timeout: 5000 }, async (t) => {
   const f = fixture(t, { authError: true });
   const turn = await f.start();
-  await assert.rejects(turn.done, /working authentication/);
+  const result = await turn.done;
+  assert.match(result.error, /working authentication/);
+  assert.deepEqual(result, { ok: false, signedOut: true, error: f.replies[0].text });
   assert.equal(f.replies.length, 1);
   assert.equal(f.replies[0].via, "error");
   assert.doesNotMatch(f.replies[0].text, /PRIVATE KEY VALUE/);
   assert.ok(f.bridges[0].isClosed && f.processes[0].closed);
+});
+
+test("signed-out prompt retires warm workers and keeps standalone errors ordinary", async (t) => {
+  const options = { onPrompt: (remote) => remote.finish() };
+  const f = fixture(t, options);
+  for (const root of ["one", "two"]) assert.deepEqual(await (await f.start({ root })).done, { ok: true });
+  options.promptError = { code: -32000, message: "authRequired PRIVATE" };
+  const result = await (await f.start({ root: "two" })).done;
+  assert.deepEqual(result, { ok: false, signedOut: true, error: f.replies[0].text });
+  assert.doesNotMatch(result.error, /PRIVATE/);
+  assert.ok(f.processes.every((p) => p.closed));
+  assert.deepEqual(await f.startOnce(), { ok: false, error: result.error });
+  delete options.promptError;
+  assert.deepEqual(await (await f.start({ root: "one" })).done, { ok: true });
+  assert.equal(f.processes.length, 4);
+});
+
+test("signed-out evidence excludes competing failures and preserves final sends", async (t) => {
+  for (const message of ["quota exceeded", "rate_limit", "model unavailable", "transport lost",
+    "Error 400", "Error 500", "tool failed", "write declined"]) {
+    const f = fixture(t, { promptError: { code: -32000, message } });
+    await assert.rejects((await f.start()).done, /could not complete/);
+  }
+  const f = fixture(t);
+  const turn = await f.start();
+  const remote = await f.waitForPrompt(0);
+  await remote.call("send", { text: "Done", final: true });
+  remote.chunk("⚠ agent executor error: Error 401, Message: PRIVATE");
+  remote.finish();
+  assert.deepEqual(await turn.done, { ok: true });
+  assert.equal(f.replies.length, 1);
+});
+
+test("signed-out setup preserves Stop, stale wakes and older hosts without a subscription", async (t) => {
+  for (const action of ["stop", "stale", "older"]) {
+    const gate = deferred();
+    const entered = deferred();
+    const f = fixture(t, {
+      rejectOption: "model", rpcError: { code: -32000, message: "Authentication required PRIVATE" },
+      beforeSpawn() { entered.resolve(); return gate.promise; },
+    });
+    let current = true;
+    const turn = await f.start({ model: "gemini-test", current: () => current });
+    await entered.promise;
+    if (action === "stop") await turn.stop();
+    if (action === "stale") current = false;
+    gate.resolve();
+    const result = await turn.done;
+    if (action === "older") {
+      assert.deepEqual(result, { ok: false, error: f.replies[0].text, signedOut: true });
+      assert.match(result.error, /agy login/);
+      assert.doesNotMatch(result.error, /PRIVATE/);
+    } else {
+      assert.deepEqual(result, { ok: true, [action === "stop" ? "stopped" : "undelivered"]: true });
+      assert.equal(f.replies.length, 0);
+    }
+    await new Promise(setImmediate);
+    assert.equal(f.processes.length, 1);
+    assert.ok(f.processes[0].closed);
+  }
+});
+
+test("signed-out executor detection excludes competing statuses and tool errors", async (t) => {
+  for (const detail of ["Error 400", "Error 500", "Error 401, Status: RESOURCE_EXHAUSTED",
+    "Error 401, Message: tool failed", "Error 401, Message: rate limit", "Error 401, Message: transport lost"]) {
+    const f = fixture(t, { onPrompt(remote) {
+      remote.chunk("⚠ agent executor error: generating and executing: " + detail + " PRIVATE");
+      remote.finish();
+    } });
+    await assert.rejects((await f.start()).done, /could not complete/);
+    assert.doesNotMatch(JSON.stringify(f.replies), /PRIVATE/);
+  }
+});
+
+test("signed-out recovery closes idle sessions before notifying and ignores historical 401s", async (t) => {
+  const warning = "⚠ agent executor error: generating and executing: Error 401, Message: PRIVATE";
+  const options = { history: [textChunk(warning)], onPrompt: (remote) => remote.finish() };
+  const f = fixture(t, options);
+  const turn = await f.start({ root: "one" });
+  await turn.done;
+  await f.reload();
+  options.authError = true;
+  assert.equal((await (await f.start({ root: "one" })).done).signedOut, true);
+  options.authError = false;
+  await (await f.start({ root: "two" })).done;
+  const warm = f.processes.at(-1);
+  assert.equal(warm.closed, false);
+  let closed;
+  const off = f.registration.credentialsRenewed(() => { closed = warm.closed; });
+  await new Promise(setImmediate);
+  off();
+  assert.equal(closed, true);
+  assert.deepEqual(await (await f.start({ root: "one" })).done, { ok: true });
+  assert.equal(f.replies.length, 1);
+});
+
+test("signed-out prompt alone cannot prove renewal via session/new", async (t) => {
+  const options = { promptError: { code: -32603, data: { status: "UNAUTHENTICATED" } } };
+  const f = fixture(t, options);
+  assert.equal((await (await f.start()).done).signedOut, true);
+  let calls = 0;
+  const off = f.registration.credentialsRenewed(() => calls++);
+  await new Promise(setImmediate);
+  off();
+  assert.equal(calls, 0);
+  assert.equal(f.processes.length, 2);
+  assert.ok(f.processes.every((p) => p.closed));
+});
+
+test("credentialsRenewed cancels pending acquisition on last unsubscribe", async (t) => {
+  const options = { authError: true };
+  const f = fixture(t, options);
+  assert.equal((await (await f.start()).done).signedOut, true);
+  const gate = deferred();
+  options.authError = false;
+  options.beforeSpawn = () => gate.promise;
+  let calls = 0;
+  const off = f.registration.credentialsRenewed(() => calls++);
+  const other = f.registration.credentialsRenewed(() => calls++);
+  await new Promise(setImmediate);
+  assert.equal(f.processes.length, 2);
+  off();
+  other();
+  gate.resolve();
+  await new Promise(setImmediate);
+  assert.equal(calls, 0);
+  assert.equal(f.processes.at(-1).closed, true);
+});
+
+test("credentialsRenewed observes sign-in only while subscribed and never requests room", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const target = new EventTarget();
+  const old = globalThis.window;
+  globalThis.window = target;
+  t.after(() => { if (old) globalThis.window = old; else delete globalThis.window; });
+  const spawns = [];
+  let fail = false, calls = 0;
+  const options = { authError: true, admitSpawn(input) {
+    spawns.push(input);
+    if (fail) throw new Error("transport");
+  } };
+  const f = fixture(t, options);
+  async function check(poll = false) {
+    if (poll) t.mock.timers.tick(60_000);
+    else target.dispatchEvent(new Event("focus"));
+    await new Promise(setImmediate);
+  }
+  await check();
+  await check(true);
+  assert.equal(spawns.length, 0);
+  const off = f.registration.credentialsRenewed(() => calls++);
+  await check();
+  fail = true;
+  await check(true);
+  assert.equal(calls, 0);
+  fail = options.authError = false;
+  await check();
+  await check(true);
+  assert.equal(calls, 1);
+  options.authError = true;
+  await check();
+  assert.equal(calls, 1);
+  options.authError = false;
+  await check(true);
+  assert.equal(calls, 2);
+  assert.ok(spawns.every((input) => !("makeRoom" in input)));
+  assert.ok(f.processes.every((p) => p.closed));
+  off();
+  const count = spawns.length;
+  await check();
+  await check(true);
+  assert.equal(spawns.length, count);
+  f.registration.credentialsRenewed(() => calls++);
+  await check();
+  await f.reload();
+  const disposed = spawns.length;
+  await check();
+  await check(true);
+  assert.equal(spawns.length, disposed);
+  assert.equal(calls, 2);
 });
 
 test("refuses an older CLI before opening an Antigravity session", { timeout: 5000 }, async (t) => {
@@ -3903,6 +4085,7 @@ test("does not start Antigravity for unadmitted or protected agents", async (t) 
   const f = fixture(t, { unadmitted: true });
   const turn = await f.start();
   assert.ok(turn.wasIgnored);
+  assert.deepEqual(await turn.done, { ok: true, undelivered: true });
   await assert.rejects(f.start({ agent: { key: "test-agent", protection: {} } }), /protected agents/);
   assert.equal(f.processes.length, 0);
 });
