@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4 — 2026-12-22
+
+**Per-agent environment variables** are available on Buzz Desktop 1.0.22 (preview) and later. Use Buzz’s **Environment variables** editor in agent settings to set values for each Sparkle agent.
+
+- Turns, model discovery and saved Activity reads use device-wide variables plus only the saved agent’s own values. Credential checks, agent creation and staged harness switches use only device-wide variables.
+- When the agent restarts, Sparkle discards its old workers and clears its cached model catalog so the new values take effect.
+- On Buzz Desktop 1.0.21 (stable) and earlier, Sparkle automatically runs without Buzz’s saved variables.
+
+Updating to v0.1.4 prompts a one-time Buzz permission review because `manifest.json` adds `"agentEnv": true` to the `agy` process grant.
+
+[Install from Git](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.4/README.md#install-from-git) · [Update an existing installation](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.4/README.md#update)
+
 ## 0.1.3 — 2026-12-22
 
 - Usage refreshes faster by reusing verified Antigravity transcripts and links between sessions and their subagents.
