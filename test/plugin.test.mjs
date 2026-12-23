@@ -3105,6 +3105,7 @@ test("inherited MCP discovery hides configuration details, handles stale workspa
   const text = view.text();
   for (const label of ["Global Antigravity config", "Workspace .agents config", "records", "new_server",
     "Not currently", "missing", "conflict", "always-proceed", "CLI policy"]) assert.ok(text.includes(label), label);
+  assert.match(text, /Approvals follow server names even if you replace a server or switch workspaces\./);
   assert.doesNotMatch(text, /PRIVATE|obsolete|buzz_private|https:/);
   assert.equal(view.nodes("button").filter(({ props }) => props.role === "switch").length, 5);
   view.nodes("button").find(({ props }) => props["aria-checked"] === true).props.onClick();

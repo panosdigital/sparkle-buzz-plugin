@@ -3418,7 +3418,7 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
       execution && h("section", { style: stack, "aria-labelledby": id + "mcp-title" },
         h("h3", { id: id + "mcp-title" }, "MCP tool approvals"),
         h("p", { className: "buzz-preference-row-description" },
-          "Approve tool prompts for this agent on this device. Use request-review without CLI allow rules. Antigravity still starts configured servers and exposes their tools to every agent. CLI allow rules and always-proceed can bypass these switches."),
+          "Approve tool prompts for this agent on this device. Approvals follow server names even if you replace a server or switch workspaces. Use request-review without CLI allow rules. Antigravity still starts configured servers and exposes their tools to every agent. CLI allow rules and always-proceed can bypass these switches."),
         h("p", { className: "buzz-preference-row-description" },
           "Sparkle declines calls covered by ask or deny rules, calls to disabled servers and calls with ambiguous names. Server names with underscores work only through call_mcp_tool."),
         mcp?.notices?.map((notice) => h("p", { key: notice, role: "status" }, notice)),
