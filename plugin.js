@@ -193,6 +193,11 @@ class SetupConnectionError extends Error {
   constructor(cause) { super("Antigravity disconnected during setup", { cause }); }
 }
 
+function serverNames(names) {
+  if (!Array.isArray(names)) return [];
+  return [...new Set(names.filter((name) => typeof name === "string").map((name) => name.trim()).filter(Boolean))].sort();
+}
+
 function config(value = {}) {
   const text = (key) => typeof value?.[key] === "string" ? value[key] : "";
   return {
@@ -201,6 +206,7 @@ function config(value = {}) {
     workspace: text("workspace") || "~/.buzz",
     acceptWorkspaceEdits: value?.acceptWorkspaceEdits === true,
     allowShellCommands: value?.allowShellCommands === true,
+    approvedMcpServers: serverNames(value?.approvedMcpServers),
     instructions: text("instructions"),
     scope: value?.scope === "channel" ? "channel" : "thread",
   };
@@ -614,7 +620,7 @@ function permissionChoice(options, kind) {
     option.optionId && counts.get(option.optionId) === 1);
 }
 
-function sessionPermission(request, sessionId, running, bridgeName, bridgeTools, externalTools, allowShellCommands, onDecline, scopedRead = false) {
+function sessionPermission(request, sessionId, running, bridgeName, bridgeTools, externalTools, allowShellCommands, onDecline, scopedRead, inherited) {
   if (running && sessionId && request?.sessionId === sessionId && Array.isArray(request.options)) {
     const call = request.toolCall;
     const route = mcpRoute(call);
@@ -624,7 +630,9 @@ function sessionPermission(request, sessionId, running, bridgeName, bridgeTools,
     const identified = typeof call?.toolCallId === "string" && call.toolCallId;
     const shell = allowShellCommands && identified && ordinaryShellCall(call);
     const approval = permissionChoice(request.options, "allow_once");
-    if (approval && (buzz || external || shell || scopedRead)) {
+    const selected = inherited && identified && call.toolCallId.trim() &&
+      request.options.filter((option) => option?.kind === "allow_once").length === 1 && inherited(call, route);
+    if (approval && (buzz || external || shell || scopedRead || selected)) {
       return { outcome: "selected", optionId: approval.optionId };
     }
     if (identified && request.options.some((option) =>
@@ -834,25 +842,72 @@ function staticHttpServer(definition) {
   return { type: "http", url: url.href, headers };
 }
 
-function externalMcp(settings, configs) {
-  const servers = [];
-  const permissions = settings?.permissions;
-  if (settings?.toolPermission !== "request-review" || !Array.isArray(permissions?.allow)) {
-    return servers;
-  }
-  const ask = permissions.ask ?? [];
-  const deny = permissions.deny ?? [];
+function blockedMcp(permissions = {}) {
+  if (!record(permissions)) return;
+  const { ask = [], deny = [] } = permissions;
   if (![ask, deny].every((rules) => Array.isArray(rules) && rules.every((rule) => typeof rule === "string"))) {
-    return servers;
+    return;
   }
   const blocked = new Set();
   for (const rule of [...ask, ...deny]) {
     if (!/^mcp\b/i.test(rule.trim())) continue;
     const match = /^mcp\(\s*(\*|[a-zA-Z0-9_-]+\/(?:\*|[a-zA-Z0-9_-]+))\s*\)$/.exec(rule.trim());
-    if (!match) return servers;
+    if (!match) return;
     blocked.add(`mcp(${match[1]})`);
   }
-  if (blocked.has("mcp(*)")) return servers;
+  return blocked;
+}
+
+function inheritedServers(configs) {
+  if (configs.some((config) => !config || (config.mcpServers != null && !record(config.mcpServers)))) return;
+  const [global, workspace] = configs.map((config) => config.mcpServers ?? {});
+  const names = new Set([...Object.keys(global), ...Object.keys(workspace)]);
+  const sources = new Map();
+  let conflict = false;
+  for (const name of names) {
+    if (Object.hasOwn(global, name) && Object.hasOwn(workspace, name)) {
+      conflict = true;
+      continue;
+    }
+    const local = Object.hasOwn(workspace, name);
+    const server = (local ? workspace : global)[name];
+    if (!record(server) || server.disabled || !/^[a-zA-Z0-9_-]+$/.test(name) || /^buzz(?:_|$)/i.test(name)) continue;
+    sources.set(name, local ? "Workspace .agents config" : "Global Antigravity config");
+  }
+  return { sources, names, conflict };
+}
+
+function inheritedApproval(settings, configs, approved) {
+  if (!approved.length || (settings.toolPermission !== undefined && settings.toolPermission !== "request-review")) return;
+  const blocked = blockedMcp(settings.permissions);
+  const servers = inheritedServers(configs);
+  if (!servers || !blocked || blocked.has("mcp(*)")) return;
+  const selected = new Set(approved.filter((name) => servers.sources.has(name)));
+  return (call, route) => {
+    if (!record(call.args) || !record(call.rawInput) || jsonKey(call.args) !== jsonKey(call.rawInput)) return false;
+    let server, tool;
+    if (call.name === "call_mcp_tool") {
+      if (!route) return false;
+      server = route.server;
+      tool = route.endpoint;
+    } else {
+      // Eager names flatten the pair. Even a disabled sibling can make the split ambiguous.
+      const match = typeof call.name === "string" && /^mcp_([a-zA-Z0-9-]+)_([a-zA-Z0-9_-]+)$/.exec(call.name);
+      if (!match) return false;
+      [, server, tool] = match;
+      for (const name of servers.names) if (name.startsWith(server + "_")) return false;
+    }
+    return selected.has(server) && /^[a-zA-Z0-9_-]+$/.test(tool) &&
+      !blocked.has("mcp(" + server + "/*)") && !blocked.has("mcp(" + server + "/" + tool + ")");
+  };
+}
+
+function externalMcp(settings, configs) {
+  const servers = [];
+  const permissions = settings?.permissions;
+  if (settings?.toolPermission !== "request-review" || !Array.isArray(permissions?.allow)) return servers;
+  const blocked = blockedMcp(permissions);
+  if (!blocked || blocked.has("mcp(*)")) return servers;
 
   const grants = new Map();
   for (const rule of permissions.allow) {
@@ -2477,6 +2532,8 @@ class Runtime {
       const bridgeTools = buzzCatalog(catalog.result.tools);
       const renderStanding = (name) => standingPrompt(instructions, name, bridgeTools, conversation);
       const definitions = externalMcp(agySettings, [globalMcp, workspaceMcp]);
+      // Rebuild for every delivery, including warm workers. Never capture an agent's choices on the worker.
+      const inherited = inheritedApproval(agySettings, [globalMcp, workspaceMcp], settings.approvedMcpServers);
       const fingerprint = jsonKey([agySettings, globalMcp, workspaceMcp]);
       const reserved = [...Object.keys(globalMcp.mcpServers ?? {}), ...Object.keys(workspaceMcp?.mcpServers ?? {})];
       const turn = activeTurn = {
@@ -2545,7 +2602,7 @@ class Runtime {
             request, current.id, acceptsTools(current), current.name, bridgeTools,
             CLIENT_APPROVAL_MODES.has(current.approvalMode) ? current.external.tools : undefined,
             CLIENT_APPROVAL_MODES.has(current.approvalMode) && allowShellCommands, () => { permissionDeclined = true; },
-            scopedRead,
+            scopedRead, CLIENT_APPROVAL_MODES.has(current.approvalMode) && inherited,
           );
           const target = scopedReadRequest(request?.toolCall);
           if (!target || !readMode(current) || !acceptsTools(current) || !current.id || current.id !== request.sessionId ||
@@ -3204,6 +3261,26 @@ function activityComponent({ createElement: h, useEffect, useId, useMemo, useRef
   };
 }
 
+async function discoverMcp(host, workspace) {
+  const [settings, global, local] = await Promise.all([AGY_SETTINGS, AGY_GLOBAL_MCP, AGY_WORKSPACE_MCP]
+    .map((path) => readAgyJson(host, path, workspace)));
+  const servers = inheritedServers([global, local]);
+  if (!settings || !servers) return { error: true };
+  const notices = [];
+  if (servers.conflict) notices.push("Skipped conflicting names in the global and workspace configs.");
+  if (settings.toolPermission !== undefined && settings.toolPermission !== "request-review") {
+    notices.push("CLI policy is outside request-review. Sparkle won’t approve MCP prompts.");
+  }
+  const blocked = blockedMcp(settings.permissions);
+  if (!blocked) notices.push("CLI policy contains unreadable rules. Sparkle won’t approve MCP prompts.");
+  else if (blocked.size) notices.push("CLI policy includes ask or deny rules. Sparkle declines matching calls.");
+  const allow = settings.permissions?.allow;
+  if (Array.isArray(allow) && allow.some((rule) => typeof rule === "string" && /^mcp\b/i.test(rule.trim()))) {
+    notices.push("CLI policy includes allow rules. Matching calls can run without Sparkle.");
+  }
+  return { sources: servers.sources, notices };
+}
+
 function settingsComponents({ createElement: h, useEffect, useId, useState, useSyncExternalStore }, runtime) {
   const stack = { display: "grid", gap: "var(--space-4)", minWidth: 0 };
   const group = (...children) => h("div", {
@@ -3218,6 +3295,18 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
     const identity = section !== "runtime";
     const execution = section !== "identity";
     const workspace = value.workspace.trim();
+    const [retry, setRetry] = useState(0);
+    const [discovery, setDiscovery] = useState(null);
+    useEffect(() => {
+      if (!execution || !workspace || discoveryDisabled) return;
+      let current = true;
+      const timer = setTimeout(async () => {
+        const result = await discoverMcp(runtime.host, workspace);
+        if (current) setDiscovery({ workspace, retry, ...result });
+      }, 250);
+      return () => { current = false; clearTimeout(timer); };
+    }, [execution, workspace, retry, discoveryDisabled]);
+    const mcp = !discoveryDisabled && discovery?.workspace === workspace && discovery.retry === retry ? discovery : null;
     const [revision, setRevision] = useState(0);
     const [catalogState, setCatalogState] = useState(null);
     useEffect(() => {
@@ -3276,18 +3365,21 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
         id: id + key, disabled, value: value[key], onChange: change(key),
         ...attributes,
       }, children));
-    const toggle = (key, label, helpId, description) => h("div", { className: "buzz-preference-row" },
+    const toggle = (key, label, helpId, description, checked = value[key],
+      onClick = () => onChange({ ...value, [key]: !checked })) => h("div", { key, className: "buzz-preference-row" },
       h("div", { className: "buzz-preference-row-content" },
         h("label", { htmlFor: id + key, className: "buzz-preference-row-label" }, label),
         h("p", { id: id + helpId, className: "buzz-preference-row-description" }, description)),
       h("div", { className: "buzz-preference-row-trailing" },
         h("button", {
           id: id + key, type: "button", role: "switch", className: "buzz-switch-control", disabled,
-          "aria-checked": value[key], "aria-describedby": id + helpId,
-          "data-checked": value[key] ? "" : undefined,
+          "aria-checked": checked, "aria-describedby": id + helpId,
+          "data-checked": checked ? "" : undefined,
           "data-disabled": disabled ? "" : undefined,
-          onClick: () => onChange({ ...value, [key]: !value[key] }),
+          onClick,
         }, h("span", { className: "buzz-switch-thumb", "aria-hidden": "true" }))));
+    const selected = value.approvedMcpServers;
+    const names = serverNames([...selected, ...(mcp?.sources?.keys() ?? [])]);
     const modelDisabled = disabled || discoveryDisabled || !catalog;
     return h("div", { "data-buzz-ui": "", style: { ...stack, containerType: "inline-size" } },
       identity && group(harnessControl,
@@ -3322,7 +3414,27 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
       toggle("acceptWorkspaceEdits", "Accept workspace edits", "workspace-edits-help",
         "Allow Antigravity’s built-in file edits in this workspace without prompting. This changes approvals on this runner. Antigravity keeps its OS access. Outside writes, shell commands, hooks, and MCP servers follow their usual policies."),
       toggle("allowShellCommands", "Allow shell commands", "shell-commands-help",
-        "Lets Sparkle approve shell commands for this agent on this device. Commands can access files and services available to your OS user. Outside built-in file tools, hooks, and MCP servers still follow their usual policies.")));
+        "Lets Sparkle approve shell commands for this agent on this device. Commands can access files and services available to your OS user. Outside built-in file tools, hooks, and MCP servers still follow their usual policies.")),
+      execution && h("section", { style: stack, "aria-labelledby": id + "mcp-title" },
+        h("h3", { id: id + "mcp-title" }, "MCP tool approvals"),
+        h("p", { className: "buzz-preference-row-description" },
+          "Approve tool prompts for this agent on this device. Use request-review without CLI allow rules. Antigravity still starts configured servers and exposes their tools to every agent. CLI allow rules and always-proceed can bypass these switches."),
+        h("p", { className: "buzz-preference-row-description" },
+          "Sparkle declines calls covered by ask or deny rules, calls to disabled servers and calls with ambiguous names. Server names with underscores work only through call_mcp_tool."),
+        mcp?.notices?.map((notice) => h("p", { key: notice, role: "status" }, notice)),
+        mcp?.error && h("div", { role: "alert" }, "Couldn’t read Antigravity settings or MCP configuration. ",
+          action("Retry", { disabled, onClick: () => setRetry((n) => n + 1) })),
+        !mcp && workspace && !discoveryDisabled && h("p", { role: "status" }, "Checking MCP servers…"),
+        mcp?.sources && !names.length && h("p", null, "No eligible MCP servers found."),
+        names.length > 0 && group(...names.map((name, index) => {
+          const checked = selected.includes(name);
+          const source = mcp?.sources?.get(name) ?? (mcp?.sources
+            ? "Not currently available in Antigravity config" : "Saved approval · configuration unverified");
+          const label = /^[a-zA-Z0-9_.-]+$/.test(name) ? name : "Invalid saved server name";
+          return toggle("mcp-" + index, label, "mcp-help-" + index, source, checked, () => onChange({
+            ...value, approvedMcpServers: checked ? selected.filter((item) => item !== name) : serverNames([...selected, name]),
+          }));
+        }))));
   }
 
   function Create({ config: value, onChange, disabled }) {

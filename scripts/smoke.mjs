@@ -32,6 +32,7 @@ const published = [];
 const logs = [];
 const endpoints = new Map();
 const permissions = [];
+const inheritedTurns = new Map();
 const builtinPermissions = [];
 const readPermissions = [];
 const starts = [];
@@ -199,6 +200,13 @@ const server = createServer(async (req, res) => {
     let part;
     if (names.length === 0) {
       part = { text: 'Fixture conversation' };
+    } else if (inheritedTurns.has(turn)) {
+      const call = inheritedTurns.get(turn);
+      if (!call || lastResponse) part = { text: 'MCP fixture complete.' };
+      else {
+        assert.ok(names.includes(call.functionCall.name), 'expected inherited schema ' + call.functionCall.name);
+        part = call;
+      }
     } else if (isUsageChild) {
       part = { text: 'Subagent usage recorded.' };
     } else if (turn === 'usage-fixture-turn') {
@@ -360,7 +368,10 @@ try {
   let bridgeNumber = 0;
   const active = new Set();
   const executable = process.env.AGY_SMOKE_BIN || 'agy';
-  console.log(`Antigravity CLI ${execFileSync(executable, ['--version'], { encoding: 'utf8' }).trim()} · ${process.env.AGY_SMOKE_MCP_SCOPE || 'workspace'} MCP fixture`);
+  const version = execFileSync(executable, ['--version'], {
+    cwd, env: { HOME: root, TMPDIR: cliTmp, PATH: process.env.PATH }, encoding: 'utf8',
+  }).trim();
+  console.log(`Antigravity CLI ${version} · ${process.env.AGY_SMOKE_MCP_SCOPE || 'workspace'} MCP fixture`);
   const bin = join(root, 'bin');
   await mkdir(bin);
   await writeFile(join(bin, 'fixture-pre-invocation'), [
@@ -907,6 +918,48 @@ try {
   assert.deepEqual(await readUsage(), [endedUsage]);
   testingUsage = false;
   console.log(`Usage: read live JSONL with ${wholeUsageFiles ? 'whole-file reads' : 'paged reads'}, attributed one Flash Lite descendant to its parent, and recovered the snapshot after New session. Usage reads left sessions and storage untouched.`);
+
+  const reviewAgent = { key: 'inherited-fixture-agent' };
+  const received = [];
+  const reviewServers = {};
+  for (const name of ['records', 'my_docs']) {
+    reviewServers[name] = { serverUrl: `${origin}/${name}`, tools: { read: { eager: true } } };
+    const tools = ['read', 'search'].map((name) => ({ name, inputSchema: schema({}) }));
+    endpoints.set('/' + name, (message) => mcp(message, name, tools, () => {
+      received.push(name + '/' + message.params.name);
+      return { content: [{ type: 'text', text: 'reviewed' }] };
+    }));
+  }
+  await writeFile(workspaceMcp, JSON.stringify({ mcpServers: reviewServers }));
+  await writeFile(settingsPath, JSON.stringify({ modelProvider: 'gemini', toolPermission: 'request-review' }));
+  const beforeReview = starts.length;
+  for (const [step, name, enabled, tool, allowed] of [
+    ['prime'], // Let agy finish discovering the workspace schemas.
+    ['off', 'records', false, 'read', false],
+    ['eager', 'records', true, 'read', true],
+    ['lazy', 'records', true, 'search', true],
+    ['disabled', 'records', false, 'search', false],
+    ['underscore-eager', 'my_docs', true, 'read', false],
+    ['underscore-lazy', 'my_docs', true, 'search', true],
+  ]) {
+    const turn = 'inherited-' + step + '-fixture-turn';
+    inheritedTurns.set(turn, name && (tool === 'read' ? functionCall('mcp_' + name + '_read', {})
+      : functionCall('call_mcp_tool', { ServerName: name, ToolName: tool, Arguments: {} })));
+    const run = await start(turn, { ...saved, approvedMcpServers: enabled ? [name] : [] }, { turnAgent: reviewAgent });
+    if (name && !allowed) {
+      await assert.rejects(withinDeadline(run.done), { message: permissionNotice });
+      assert.deepEqual(published.pop(), { via: 'error', text: permissionNotice });
+    } else {
+      await withinDeadline(run.done);
+      assert.deepEqual(published.pop(), { via: 'fallback', text: 'MCP fixture complete.' });
+    }
+    assert.deepEqual(received.splice(0), allowed ? [name + '/' + tool] : [], step);
+    assert.equal(starts.length, beforeReview + 1);
+  }
+  await spec.retire(reviewAgent.key);
+  await writeFile(workspaceMcp, configs.get(workspaceMcp));
+  await writeFile(settingsPath, settings);
+  console.log('Inherited MCP on one worker: off → eager and lazy approved → off. Underscore name approved only through call_mcp_tool.');
 
   vertex = await startVertexFixture(root, server, origin);
   const vertexSettings = JSON.parse(settings);

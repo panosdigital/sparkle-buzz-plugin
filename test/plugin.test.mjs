@@ -206,7 +206,7 @@ function fixture(t, options = {}) {
   const host = {
     ...(options.onProcessLimit && { onProcessLimit: options.onProcessLimit }),
     resolveDirectory: options.resolveDirectory ?? (async (path) => path.replace(/^~/, "/home/test")),
-    readFile: async (path) => new TextEncoder().encode(options.files?.get(path) ?? ""),
+    readFile: options.readFile ?? (async (path) => new TextEncoder().encode(options.files?.get(path) ?? "")),
     async serveMcp(handler) {
       await options.admitMcp?.();
       const port = 2000 + bridges.length;
@@ -717,7 +717,7 @@ test("shared preferences apply the plugin defaults for omitted fields", (t) => {
   assert.deepEqual(schema, { model: "string", effort: "string", scope: ["thread", "channel"] });
   const local = {
     model: "gemini-test", effort: "high", scope: "channel", workspace: "/local/work",
-    acceptWorkspaceEdits: true, allowShellCommands: true, instructions: "Local prompt.",
+    acceptWorkspaceEdits: true, allowShellCommands: true, approvedMcpServers: ["local"], instructions: "Local prompt.",
   };
   assert.deepEqual(withSynced(local, {}), { ...local, model: "", effort: "", scope: "thread" });
   assert.deepEqual(withSynced(local, { model: "", scope: "thread", workspace: "/other/work", acceptWorkspaceEdits: false, allowShellCommands: false }),
@@ -3043,6 +3043,147 @@ test("a stalled directory lookup declines the scoped read while ACP can keep rec
     await assert.rejects(turn.done, { message: permissionNotice });
     assert.deepEqual(f.permissions, [decision("once"), decision("deny")]);
   } finally { stalled.resolve(); }
+});
+
+const inheritedGlobal = "~/.gemini/config/mcp_config.json";
+const inheritedWorkspace = ".agents/mcp_config.json";
+const inheritedSettings = "~/.gemini/antigravity-cli/settings.json";
+const inheritedConfig = (names) => JSON.stringify({ mcpServers: Object.fromEntries(names.map((name) =>
+  [name, { command: "PRIVATE", args: ["PRIVATE"], env: { PRIVATE: "PRIVATE" }, disabled: name === "off" }])) });
+const inheritedCall = (server, lazy = false) => {
+  const args = lazy ? { ServerName: server, ToolName: "read_all", Arguments: {} } : { toolSummary: "Read" };
+  return { name: lazy ? "call_mcp_tool" : `mcp_${server}_read_all`, args, rawInput: args };
+};
+
+test("inherited MCP selections normalize locally and preserve missing names through saves", async (t) => {
+  const view = settingsView(t);
+  assert.deepEqual(view.defaults().config.approvedMcpServers, []);
+  const agent = { key: "a", config: { approvedMcpServers: [" z ", "", null, "gone", "z", 1] } };
+  let saved;
+  const render = () => view.render({ agent, settingsSection: "runtime", save: async (value) => { saved = value; } });
+  render().control("allowShellCommands").props.onClick();
+  await render().form.props.onSubmit({ preventDefault() {} });
+  assert.deepEqual(saved.approvedMcpServers, ["gone", "z"]);
+  view.unmount();
+  agent.config = saved;
+  assert.equal(render().control("mcp-0").props["aria-checked"], true);
+  view.unmount();
+  let created;
+  const props = { config: saved, onChange: (config) => { created = config; } };
+  view.createControl(props, "mcp-0").props.onClick();
+  assert.deepEqual(created.approvedMcpServers, ["z"]);
+});
+
+test("inherited MCP discovery hides configuration details, handles stale workspaces and retries", async (t) => {
+  const view = activityView();
+  const held = deferred();
+  let broken = true;
+  const bytes = (s) => new TextEncoder().encode(s);
+  const { registration } = fixture(t, { react: view.react, readFile: async (path, { cwd }) => {
+    if (path === inheritedSettings) return bytes(JSON.stringify({ toolPermission: "always-proceed",
+      permissions: { allow: ["mcp(records/read_all)"] } }));
+    if (path === inheritedGlobal) return bytes(inheritedConfig(["records", "duplicate", "off", "buzz_private"]));
+    if (cwd === "/first") return held.promise;
+    return bytes(broken ? "{PRIVATE" : JSON.stringify({ mcpServers: { duplicate: {},
+      new_server: { serverUrl: "https://PRIVATE", headers: { PRIVATE: "PRIVATE" } } } }));
+  } });
+  t.after(view.close);
+  const props = (workspace) => ({ agent: { key: "test", config: { workspace, approvedMcpServers: ["missing"] } },
+    settingsSection: "runtime" });
+  const tab = registration.tabs.find(({ role }) => role === "settings");
+  const discover = async () => { await new Promise((resolve) => setTimeout(resolve, 300)); return view.text(); };
+  view.open(tab, props("/first"));
+  await discover();
+  view.update(props("/second"));
+  assert.doesNotMatch(await discover(), /PRIVATE/);
+  broken = false;
+  view.nodes("button").find((button) => JSON.stringify(button.children).includes("Retry")).props.onClick();
+  view.text();
+  await discover();
+  held.resolve(bytes(inheritedConfig(["obsolete"])));
+  await new Promise((resolve) => setImmediate(resolve));
+  const text = view.text();
+  for (const label of ["Global Antigravity config", "Workspace .agents config", "records", "new_server",
+    "Not currently", "missing", "conflict", "always-proceed", "CLI policy"]) assert.ok(text.includes(label), label);
+  assert.doesNotMatch(text, /PRIVATE|obsolete|buzz_private|https:/);
+  assert.equal(view.nodes("button").filter(({ props }) => props.role === "switch").length, 5);
+  view.nodes("button").find(({ props }) => props["aria-checked"] === true).props.onClick();
+  assert.doesNotMatch(view.text(), /missing/);
+});
+
+test("inherited MCP approvals follow each turn on one worker and standalone agents", async (t) => {
+  const files = new Map([[inheritedGlobal, inheritedConfig(["records"])]]);
+  const f = fixture(t, { files });
+  const config = { approvedMcpServers: ["records"] };
+  for (const [index, enabled] of [false, true, false].entries()) {
+    const turn = await f.start({ config: enabled ? config : {} });
+    const prompt = await f.waitForPrompt(index);
+    prompt.ask(inheritedCall("records"));
+    prompt.ask(inheritedCall("records", true));
+    prompt.finish();
+    if (enabled) await turn.done;
+    else await assert.rejects(turn.done, { message: permissionNotice });
+  }
+  assert.equal(f.processes.length, 1);
+  for (const [index, enabled] of [true, false].entries()) {
+    const result = f.startOnce({ input: { agent: { key: "timer-" + index }, config: enabled ? config : {} } });
+    const prompt = await f.waitForPrompt(index + 3);
+    prompt.ask(inheritedCall("records", true));
+    prompt.finish();
+    assert.equal((await result).ok, enabled);
+  }
+  assert.deepEqual(f.permissions.map((p) => p.optionId), ["deny", "deny", "once", "once", "deny", "deny", "once", "deny"]);
+});
+
+test("inherited MCP declines malformed lazy calls, plan mode and requests after completion", async (t) => {
+  const files = new Map([[inheritedGlobal, inheritedConfig(["records"])]]);
+  const f = fixture(t, { files });
+  const turn = await f.start({ config: { approvedMcpServers: ["records"] } });
+  const prompt = await f.waitForPrompt(0);
+  const lazy = inheritedCall("records", true);
+  for (const args of [{ ...lazy.args, extra: true }, { ...lazy.args, ServerName: "Records" },
+    { ...lazy.args, Arguments: [] }, { ...lazy.args, ToolName: "" }]) prompt.ask({ ...lazy, args, rawInput: args });
+  prompt.ask({ ...lazy, rawInput: {} });
+  prompt.ask({ ...lazy, args: undefined });
+  prompt.mode("plan");
+  prompt.ask(lazy);
+  prompt.mode("default");
+  prompt.ask(lazy);
+  prompt.finishWithLatePermissions(lazy);
+  await assert.rejects(turn.done, { message: permissionNotice });
+  assert.deepEqual(f.permissions.map((p) => p.optionId ?? p.outcome), [...Array(7).fill("deny"), "once", "cancelled"]);
+});
+
+test("inherited MCP checks both scopes, route ambiguity, policy and permission integrity", async (t) => {
+  const approvedMcpServers = ["records", "foo", "foo_bar", "off", "dup", "buzz_private", "gone", "local"];
+  const files = new Map([[inheritedGlobal, inheritedConfig(approvedMcpServers.slice(0, 6))],
+    [inheritedWorkspace, inheritedConfig(["dup", "local"])]]);
+  const f = fixture(t, { files });
+  const valid = inheritedCall("records");
+  for (const [i, policy] of [{}, { toolPermission: "always-proceed" }, { permissions: { deny: ["mcp(records/*)"] } },
+    { permissions: { ask: ["mcp(records/read_all)"] } }, { permissions: { ask: ["mcp(broken"] } }].entries()) {
+    files.set(inheritedSettings, JSON.stringify(policy));
+    const run = await f.start({ config: { approvedMcpServers } });
+    const prompt = await f.waitForPrompt(i);
+    const offset = f.permissions.length;
+    if (!i) {
+      for (const name of ["foo", "foo_bar", "dup", "off", "buzz_private", "gone"]) prompt.ask(inheritedCall(name));
+      for (const name of ["dup", "off", "buzz_private", "gone"]) prompt.ask(inheritedCall(name, true));
+      prompt.ask({ ...valid, args: {} });
+      prompt.ask({ ...valid, toolCallId: "" });
+      prompt.ask(valid, "wrong");
+      prompt.ask(valid, undefined, [{ kind: "allow_once", optionId: "a" }, { kind: "allow_once", optionId: "b" },
+        { kind: "reject_once", optionId: "deny" }]);
+      prompt.ask(inheritedCall("foo_bar", true));
+      prompt.ask(inheritedCall("local"));
+    }
+    prompt.ask(valid);
+    prompt.finish();
+    await assert.rejects(run.done, { message: permissionNotice });
+    assert.deepEqual(f.permissions.slice(offset).map((p) => p.optionId), i ? ["deny"] :
+      [...Array(12).fill("deny"), undefined, "deny", "once", "once", "once"]);
+    if (!i) assert.deepEqual(f.permissions[offset + 12], { outcome: "cancelled" });
+  }
 });
 
 test("shell approval follows the saved runner preference in the same ACP session", async (t) => {

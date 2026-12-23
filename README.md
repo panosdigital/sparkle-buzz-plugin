@@ -78,6 +78,14 @@ Sparkle uses the Antigravity CLI on the machine running Buzz. You can authentica
 - **Accept workspace edits** lets Antigravity’s built-in file tools edit inside the workspace without prompting. Defaults to off and stays local to this device; outside writes, shell commands, hooks, and MCP servers follow their usual policies.
 - **Allow shell commands** lets Sparkle approve eligible shell commands for the agent on this device. Defaults to off and stays local to this device. Approved commands run with the desktop user’s OS access.
 
+### MCP tool approvals
+
+In Create or the agent’s Settings, turn on **MCP tool approvals** for each server whose tools Sparkle may approve automatically. Selections start empty and stay on this device for this agent. Changes apply on the next turn. Sparkle lists names from the global `~/.gemini/config/mcp_config.json` and the workspace’s `.agents/mcp_config.json`. A saved name stays selected if it disappears. Remove the selection if you don’t want approval to resume when that name becomes eligible again, including in another workspace.
+
+Use `"toolPermission": "request-review"` in `~/.gemini/antigravity-cli/settings.json` and remove matching MCP `allow` rules for servers you want Sparkle to review. Sparkle declines matching `ask` and `deny` calls, disabled entries, reserved Buzz names and names defined in both files. Eager calls like `mcp_records_read_all` need an unambiguous server prefix. For instance, defining `records_team` makes eager calls for `records` ambiguous too. Names containing underscores require the lazy `call_mcp_tool` route.
+
+**Turning a switch off only declines prompts sent to Sparkle.** Antigravity can still start configured servers and show their tools to every agent. CLI `allow` rules and `always-proceed` can run calls without a prompt. Existing exact CLI grants for static HTTP tools still work through Sparkle’s additional route. To prevent access across agents, change the server or CLI permissions directly.
+
 ## Permissions and data handling
 
 The manifest requests:
