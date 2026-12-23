@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.5 — 2026-12-23
+
+**MCP tool approvals** in Create and agent Settings let you choose which servers’ tool prompts Sparkle approves for each agent. Servers come from Antigravity CLI’s global and workspace MCP configs. Switches default to off, stay on this device and take effect on the next turn.
+
+- Use `request-review` without matching CLI `allow` rules. Switches control only prompts Antigravity sends to Sparkle. Antigravity still starts configured servers and shows their tools to every agent. CLI `allow` rules and `always-proceed` bypass the switches.
+- Sparkle declines calls covered by `ask` or `deny` rules, calls to disabled servers and calls to names defined in both configs. Server names with underscores require the lazy `call_mcp_tool` route.
+- Approvals follow server names even if you replace a server or switch workspaces.
+
+The `manifest.json` file and host grants are unchanged from v0.1.4, so Buzz can update Sparkle without prompting for new permissions.
+
+[Install from Git](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.5/README.md#install-from-git) · [Update an existing installation](https://github.com/panosdigital/sparkle-buzz-plugin/blob/v0.1.5/README.md#update)
+
 ## 0.1.4 — 2026-12-22
 
 **Per-agent environment variables** are available on Buzz Desktop 1.0.22 (preview) and later. Use Buzz’s **Environment variables** editor in agent settings to set values for each Sparkle agent.
