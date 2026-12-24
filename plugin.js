@@ -31,7 +31,9 @@ const WARM_LIMIT = 12;
 const PROCESS_LIMIT = "Too many processes are running";
 const HOST_LIMITS = new Set([PROCESS_LIMIT, "Too many MCP servers are running"]);
 const BACKGROUND_TOOLS = new Set(["schedule", "invoke_subagent", "manage_subagents", "swarm"]);
-const FRAME_LIMIT = 4 * 1024 * 1024;
+const TEXT_LIMIT = 4 * 1024 * 1024;
+const ACP_FRAME_BYTES = 128 * 1024 * 1024;
+const utf8 = new TextEncoder();
 const ACTIVITY_ITEMS = 200;
 const ACTIVITY_TEXT = 16_000;
 const ACTIVITY_PROMPT = 64_000;
@@ -148,7 +150,7 @@ class AgentMessages {
     if (kind === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
       const prefix = "⚠ agent executor error:";
       if (this.pending && this.text.trimStart().startsWith(prefix)) {
-        this.text = (this.text + update.content.text).slice(0, FRAME_LIMIT);
+        this.text = (this.text + update.content.text).slice(0, TEXT_LIMIT);
         return;
       }
       // Only a partial prefix can carry over here. An ordinary warning may
@@ -236,7 +238,8 @@ class Acp {
     this.events = events;
     this.calls = new Map();
     this.nextId = 0;
-    this.buffer = "";
+    this.fragments = [];
+    this.frameBytes = 0;
   }
 
   async spawn(options, signal, envAgent) {
@@ -281,23 +284,38 @@ class Acp {
 
   fail(error) {
     this.failure ??= error;
+    this.fragments = [];
+    this.frameBytes = 0;
     for (const call of this.calls.values()) call.reject(error);
     this.calls.clear();
     this.endPrompt?.();
   }
 
   receive(data) {
-    if (this.failure) return;
-    this.buffer += data;
-    for (;;) {
-      const newline = this.buffer.indexOf("\n");
-      if (newline > FRAME_LIMIT || (newline < 0 && this.buffer.length > FRAME_LIMIT)) {
+    let start = 0;
+    while (!this.failure && start < data.length) {
+      const newline = data.indexOf("\n", start);
+      const fragment = data.slice(start, newline < 0 ? data.length : newline);
+      // The host delivers complete UTF-8 characters. Avoid encoding a second copy of base64.
+      const bytes = /\P{ASCII}/u.test(fragment) ? utf8.encode(fragment).length : fragment.length;
+      if (this.frameBytes + bytes > ACP_FRAME_BYTES) {
         this.fail(new SparkleError("Antigravity CLI sent an ACP message larger than Buzz can handle."));
         return;
       }
-      if (newline < 0) return;
-      const line = this.buffer.slice(0, newline).trim();
-      this.buffer = this.buffer.slice(newline + 1);
+      if (newline < 0) {
+        this.fragments.push(fragment);
+        this.frameBytes += bytes;
+        return;
+      }
+      let line = fragment;
+      if (this.fragments.length) {
+        this.fragments.push(fragment);
+        line = this.fragments.join("");
+        this.fragments = [];
+        this.frameBytes = 0;
+      }
+      start = newline + 1;
+      line = line.trim();
       if (!line) continue;
       let message;
       try { message = JSON.parse(line); }
@@ -1092,7 +1110,7 @@ class ActivityPrompt {
     for (;;) {
       const newline = text.indexOf("\n", start);
       const end = newline < 0 ? text.length : newline;
-      const limit = this.section?.request ? FRAME_LIMIT : 1024;
+      const limit = this.section?.request ? TEXT_LIMIT : 1024;
       const kept = Math.min(end, start + limit - this.line.length);
       this.line += text.slice(start, kept);
       this.clippedLine ||= kept < end;
@@ -2623,7 +2641,7 @@ class Runtime {
           if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" &&
               typeof update.content.text === "string") {
             markSeen();
-            replyText = (replyText + update.content.text).slice(-FRAME_LIMIT);
+            replyText = (replyText + update.content.text).slice(-TEXT_LIMIT);
           } else if (update?.sessionUpdate === "tool_call") {
             markSeen();
             replyText = "";

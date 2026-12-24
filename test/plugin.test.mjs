@@ -13,6 +13,79 @@ const textChunk = (text, sessionUpdate = "agent_message_chunk") => ({
   sessionUpdate, content: { type: "text", text },
 });
 
+// Inspect partial lines and held text without exposing plugin internals to Buzz.
+const source = await readFile(new URL("../plugin.js", import.meta.url), "utf8");
+const { Acp, AgentMessages, ActivityPrompt } = await import(
+  "data:text/javascript," + encodeURIComponent(source + "\nexport { Acp, AgentMessages, ActivityPrompt };")
+);
+const mib = 1024 * 1024;
+const updateLine = (id) => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { id } });
+
+test("ACP stdout accepts a chunked 5 MiB update and continues in the same chunk", () => {
+  const seen = [];
+  const acp = new Acp({}, { update: ({ id }) => seen.push(id.length) });
+  const line = updateLine("a".repeat(5 * mib));
+  for (let i = 0; i < line.length; i += 8192) acp.receive(line.slice(i, i + 8192));
+  acp.receive("\n \r\n " + updateLine("ok") + "\r\n");
+  assert.equal(acp.failure?.message, undefined);
+  assert.deepEqual(seen, [5 * mib, 2]);
+});
+
+test("ACP stdout counts UTF-8 bytes before joining complete or unfinished lines", () => {
+  const padding = " ".repeat(mib);
+  const line = updateLine("é");
+  const tail = padding.slice(Buffer.byteLength(line)) + line;
+  for (const suffix of ["\n", " \n", " "]) {
+    const seen = [];
+    const acp = new Acp({}, { update: ({ id }) => seen.push(id) });
+    for (let i = 0; i < 127; i++) acp.receive(padding);
+    acp.receive(tail);
+    assert.equal(acp.failure?.message, undefined);
+    if (suffix !== "\n") acp.fragments.join = () => assert.fail("joined oversized line");
+    acp.receive(suffix + (suffix.endsWith("\n") ? updateLine("same") + "\n" : ""));
+    if (suffix !== "\n") {
+      assert.equal(acp.failure?.message, "Antigravity CLI sent an ACP message larger than Buzz can handle.");
+      assert.equal(acp.fragments.length, 0);
+    }
+    acp.receive(updateLine("later") + "\n");
+    assert.deepEqual(seen, suffix === "\n" ? ["é", "same", "later"] : []);
+  }
+});
+
+test("ACP failure discards partial stdout immediately and invalid JSON stops dispatch", () => {
+  const acp = new Acp({}, { update: () => assert.fail("unexpected update") });
+  acp.receive("partial");
+  assert.equal(acp.fragments.length, 1);
+  acp.fail(new Error("closed"));
+  assert.equal(acp.fragments.length, 0);
+  assert.equal(acp.frameBytes, 0);
+  const invalid = new Acp({}, acp.events);
+  invalid.receive("invalid\n" + updateLine("ignored") + "\n");
+  assert.equal(invalid.failure?.message, "Antigravity CLI sent invalid ACP data. Check that agy acp works in a terminal.");
+});
+
+test("diagnostics, Activity request lines and fallback replies retain their 4 MiB caps", async (t) => {
+  const text = "a".repeat(4 * mib);
+  const messages = new AgentMessages(() => assert.fail("unexpected diagnostic"));
+  messages.update(textChunk("⚠ agent executor error:"));
+  messages.update(textChunk(text));
+  assert.equal(messages.text.length, text.length);
+  const activity = new ActivityPrompt();
+  activity.section = { request: true };
+  activity.append(text + "!");
+  assert.equal(activity.line.length, text.length);
+  assert.equal(activity.clippedLine, true);
+  const f = fixture(t, { onPrompt(prompt) {
+    prompt.chunk("discard");
+    prompt.chunk(text);
+    prompt.finish();
+  } });
+  await (await f.start()).done;
+  assert.equal(f.replies[0].via, "fallback");
+  assert.equal(f.replies[0].text.length, text.length);
+  assert.ok(f.replies[0].text === text);
+});
+
 // Exercise the contributed tab's lifecycle without a DOM or dependencies.
 function activityView() {
   const mounted = new Map();
