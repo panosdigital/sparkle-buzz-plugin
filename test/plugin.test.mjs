@@ -452,7 +452,7 @@ function fixture(t, options = {}) {
       };
     },
   };
-  const activate = () => apply({
+  const activate = () => (options.apply ?? apply)({
     host: { ...host, ...options.usageHost }, react: options.react ?? {}, effect: (setup) => { cleanup = setup(); },
     settingsCards: options.settingsCards,
     agents: {
@@ -818,10 +818,10 @@ test("shared preferences apply the plugin defaults for omitted fields", (t) => {
   assert.equal(registration.adopt(registration.carry(local), {}).allowShellCommands, false);
 });
 
-function settingsView(t) {
+function settingsView(t, pluginApply = apply) {
   const state = [];
   let hook = 0;
-  const { registration } = fixture(t, { react: {
+  const { registration } = fixture(t, { apply: pluginApply, react: {
     createElement: (type, props, ...children) => ({ type, props, children }),
     useId: () => "settings-",
     useEffect: () => {},
@@ -3145,8 +3145,78 @@ const inheritedCall = (server, lazy = false) => {
   return { name: lazy ? "call_mcp_tool" : `mcp_${server}_read_all`, args, rawInput: args };
 };
 
-test("inherited MCP selections normalize locally and preserve missing names through saves", async (t) => {
+test("Create and both Settings layouts skip MCP discovery and controls", async (t) => {
+  const reads = [];
+  const config = { workspace: "/fixture", approvedMcpServers: ["records"] };
+  const agent = { key: "test", config };
+  const views = ["create", "runtime", undefined].map((section) => {
+    const view = activityView();
+    const { registration } = fixture(t, { react: view.react, readFile: async (path) => {
+      reads.push(path);
+      return new TextEncoder().encode("{}");
+    } });
+    t.after(view.close);
+    if (section === "create") view.open({ component: registration.Create }, { config });
+    else view.open(registration.tabs.find(({ role }) => role === "settings"), { agent, settingsSection: section });
+    return view;
+  });
+  function check() {
+    for (const view of views) {
+      assert.doesNotMatch(view.text(), /MCP tool approvals|Checking MCP servers|records|Discard changes/);
+      assert.equal(view.nodes("button").filter(({ props }) => props.role === "switch").length, 2);
+    }
+  }
+  check();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  check();
+  assert.deepEqual(reads.filter((path) => [inheritedSettings, inheritedGlobal, inheritedWorkspace].includes(path)), []);
+});
+
+test("hidden MCP selections stay clean and survive unrelated saves and sync", async (t) => {
   const view = settingsView(t);
+  const agent = { key: "a", config: { approvedMcpServers: [" z ", "", null, "gone", "z", 1] } };
+  let saved;
+  const render = () => view.render({ agent, settingsSection: "runtime", save: async (value) => { saved = value; } });
+  const submit = () => render().form.props.onSubmit({ preventDefault() {} });
+  await submit();
+  assert.equal(saved, undefined);
+  render().control("allowShellCommands").props.onClick();
+  await submit();
+  assert.equal(saved.allowShellCommands, true);
+  assert.deepEqual(saved.approvedMcpServers, ["gone", "z"]);
+  const { withSynced } = fixture(t).registration.syncedSettings;
+  const synced = withSynced(saved, { scope: "channel", approvedMcpServers: ["remote"] });
+  assert.equal(synced.scope, "channel");
+  assert.deepEqual(synced.approvedMcpServers, ["gone", "z"]);
+});
+
+test("saved MCP selections cannot approve eager or lazy prompts on fresh, warm or standalone turns", async (t) => {
+  const files = new Map([[inheritedGlobal, inheritedConfig(["records"])],
+    [inheritedSettings, JSON.stringify({ toolPermission: "request-review" })]]);
+  const f = fixture(t, { files });
+  const config = { approvedMcpServers: ["records"] };
+  for (let index = 0; index < 3; index++) {
+    const standalone = index === 2;
+    const done = standalone ? f.startOnce({ input: { agent: { key: "timer" }, config } })
+      : (await f.start({ config })).done;
+    const prompt = await f.waitForPrompt(index);
+    prompt.ask(inheritedCall("records"));
+    prompt.ask(inheritedCall("records", true));
+    prompt.finish();
+    if (standalone) assert.equal((await done).ok, false);
+    else await assert.rejects(done, { message: permissionNotice });
+    assert.equal(f.processes.length, standalone ? 2 : 1);
+  }
+  assert.deepEqual(f.permissions.map((p) => p.optionId), Array(6).fill("deny"));
+});
+
+// Exercise the retained implementation without exposing a runtime override.
+const enabledSource = source.replace("const MCP_TOOL_APPROVALS = false;", "const MCP_TOOL_APPROVALS = true;");
+assert.notEqual(enabledSource, source);
+const { apply: applyWithApprovals } = await import("data:text/javascript," + encodeURIComponent(enabledSource));
+
+test("inherited MCP selections normalize locally and preserve missing names through saves", async (t) => {
+  const view = settingsView(t, applyWithApprovals);
   assert.deepEqual(view.defaults().config.approvedMcpServers, []);
   const agent = { key: "a", config: { approvedMcpServers: [" z ", "", null, "gone", "z", 1] } };
   let saved;
@@ -3169,7 +3239,7 @@ test("inherited MCP discovery hides configuration details, handles stale workspa
   const held = deferred();
   let broken = true;
   const bytes = (s) => new TextEncoder().encode(s);
-  const { registration } = fixture(t, { react: view.react, readFile: async (path, { cwd }) => {
+  const { registration } = fixture(t, { apply: applyWithApprovals, react: view.react, readFile: async (path, { cwd }) => {
     if (path === inheritedSettings) return bytes(JSON.stringify({ toolPermission: "always-proceed",
       permissions: { allow: ["mcp(records/read_all)"] } }));
     if (path === inheritedGlobal) return bytes(inheritedConfig(["records", "duplicate", "off", "buzz_private"]));
@@ -3204,7 +3274,7 @@ test("inherited MCP discovery hides configuration details, handles stale workspa
 
 test("inherited MCP approvals follow each turn on one worker and standalone agents", async (t) => {
   const files = new Map([[inheritedGlobal, inheritedConfig(["records"])]]);
-  const f = fixture(t, { files });
+  const f = fixture(t, { apply: applyWithApprovals, files });
   const config = { approvedMcpServers: ["records"] };
   for (const [index, enabled] of [false, true, false].entries()) {
     const turn = await f.start({ config: enabled ? config : {} });
@@ -3228,7 +3298,7 @@ test("inherited MCP approvals follow each turn on one worker and standalone agen
 
 test("inherited MCP declines malformed lazy calls, plan mode and requests after completion", async (t) => {
   const files = new Map([[inheritedGlobal, inheritedConfig(["records"])]]);
-  const f = fixture(t, { files });
+  const f = fixture(t, { apply: applyWithApprovals, files });
   const turn = await f.start({ config: { approvedMcpServers: ["records"] } });
   const prompt = await f.waitForPrompt(0);
   const lazy = inheritedCall("records", true);
@@ -3249,7 +3319,7 @@ test("inherited MCP checks both scopes, route ambiguity, policy and permission i
   const approvedMcpServers = ["records", "foo", "foo_bar", "off", "dup", "buzz_private", "gone", "local"];
   const files = new Map([[inheritedGlobal, inheritedConfig(approvedMcpServers.slice(0, 6))],
     [inheritedWorkspace, inheritedConfig(["dup", "local"])]]);
-  const f = fixture(t, { files });
+  const f = fixture(t, { apply: applyWithApprovals, files });
   const valid = inheritedCall("records");
   for (const [i, policy] of [{}, { toolPermission: "always-proceed" }, { permissions: { deny: ["mcp(records/*)"] } },
     { permissions: { ask: ["mcp(records/read_all)"] } }, { permissions: { ask: ["mcp(broken"] } }].entries()) {

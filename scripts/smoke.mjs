@@ -933,33 +933,33 @@ try {
   await writeFile(workspaceMcp, JSON.stringify({ mcpServers: reviewServers }));
   await writeFile(settingsPath, JSON.stringify({ modelProvider: 'gemini', toolPermission: 'request-review' }));
   const beforeReview = starts.length;
-  for (const [step, name, enabled, tool, allowed] of [
+  for (const [step, name, selected, tool] of [
     ['prime'], // Let agy finish discovering the workspace schemas.
-    ['off', 'records', false, 'read', false],
-    ['eager', 'records', true, 'read', true],
-    ['lazy', 'records', true, 'search', true],
-    ['disabled', 'records', false, 'search', false],
-    ['underscore-eager', 'my_docs', true, 'read', false],
-    ['underscore-lazy', 'my_docs', true, 'search', true],
+    ['off', 'records', false, 'read'],
+    ['eager', 'records', true, 'read'],
+    ['lazy', 'records', true, 'search'],
+    ['disabled', 'records', false, 'search'],
+    ['underscore-eager', 'my_docs', true, 'read'],
+    ['underscore-lazy', 'my_docs', true, 'search'],
   ]) {
     const turn = 'inherited-' + step + '-fixture-turn';
     inheritedTurns.set(turn, name && (tool === 'read' ? functionCall('mcp_' + name + '_read', {})
       : functionCall('call_mcp_tool', { ServerName: name, ToolName: tool, Arguments: {} })));
-    const run = await start(turn, { ...saved, approvedMcpServers: enabled ? [name] : [] }, { turnAgent: reviewAgent });
-    if (name && !allowed) {
+    const run = await start(turn, { ...saved, approvedMcpServers: selected ? [name] : [] }, { turnAgent: reviewAgent });
+    if (name) {
       await assert.rejects(withinDeadline(run.done), { message: permissionNotice });
       assert.deepEqual(published.pop(), { via: 'error', text: permissionNotice });
     } else {
       await withinDeadline(run.done);
       assert.deepEqual(published.pop(), { via: 'fallback', text: 'MCP fixture complete.' });
     }
-    assert.deepEqual(received.splice(0), allowed ? [name + '/' + tool] : [], step);
+    assert.deepEqual(received.splice(0), [], step);
     assert.equal(starts.length, beforeReview + 1);
   }
   await spec.retire(reviewAgent.key);
   await writeFile(workspaceMcp, configs.get(workspaceMcp));
   await writeFile(settingsPath, settings);
-  console.log('Inherited MCP on one worker: off → eager and lazy approved → off. Underscore name approved only through call_mcp_tool.');
+  console.log('Inherited MCP on one worker declined eager and lazy calls even for saved selections, including underscore names.');
 
   vertex = await startVertexFixture(root, server, origin);
   const vertexSettings = JSON.parse(settings);

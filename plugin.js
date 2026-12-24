@@ -1,6 +1,8 @@
 export const inject = ["agents", "host", "react", "settingsCards"];
 
 const NAME = "Sparkle";
+// Keep saved selections inactive until Antigravity supports per-session MCP filtering.
+const MCP_TOOL_APPROVALS = false;
 const STORAGE = "digital.panos.sparkle-buzz-plugin/session/agy/";
 const USAGE_STARTS = "digital.panos.sparkle-buzz-plugin/usage/v1/";
 const USAGE_BRAIN = ".gemini/antigravity-cli/brain";
@@ -901,6 +903,7 @@ function inheritedServers(configs) {
 }
 
 function inheritedApproval(settings, configs, approved) {
+  if (!MCP_TOOL_APPROVALS) return;
   if (!approved.length || (settings.toolPermission !== undefined && settings.toolPermission !== "request-review")) return;
   const blocked = blockedMcp(settings.permissions);
   const servers = inheritedServers(configs);
@@ -3321,7 +3324,7 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
     const [retry, setRetry] = useState(0);
     const [discovery, setDiscovery] = useState(null);
     useEffect(() => {
-      if (!execution || !workspace || discoveryDisabled) return;
+      if (!MCP_TOOL_APPROVALS || !execution || !workspace || discoveryDisabled) return;
       let current = true;
       const timer = setTimeout(async () => {
         const result = await discoverMcp(runtime.host, workspace);
@@ -3402,7 +3405,7 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
           onClick,
         }, h("span", { className: "buzz-switch-thumb", "aria-hidden": "true" }))));
     const selected = value.approvedMcpServers;
-    const names = serverNames([...selected, ...(mcp?.sources?.keys() ?? [])]);
+    const names = MCP_TOOL_APPROVALS ? serverNames([...selected, ...(mcp?.sources?.keys() ?? [])]) : [];
     const modelDisabled = disabled || discoveryDisabled || !catalog;
     return h("div", { "data-buzz-ui": "", style: { ...stack, containerType: "inline-size" } },
       identity && group(harnessControl,
@@ -3438,7 +3441,7 @@ function settingsComponents({ createElement: h, useEffect, useId, useState, useS
         "Allow Antigravity’s built-in file edits in this workspace without prompting. This changes approvals on this runner. Antigravity keeps its OS access. Outside writes, shell commands, hooks, and MCP servers follow their usual policies."),
       toggle("allowShellCommands", "Allow shell commands", "shell-commands-help",
         "Lets Sparkle approve shell commands for this agent on this device. Commands can access files and services available to your OS user. Outside built-in file tools, hooks, and MCP servers still follow their usual policies.")),
-      execution && h("section", { style: stack, "aria-labelledby": id + "mcp-title" },
+      MCP_TOOL_APPROVALS && execution && h("section", { style: stack, "aria-labelledby": id + "mcp-title" },
         h("h3", { id: id + "mcp-title" }, "MCP tool approvals"),
         h("p", { className: "buzz-preference-row-description" },
           "Approve tool prompts for this agent on this device. Approvals follow server names even if you replace a server or switch workspaces. Use request-review without CLI allow rules. Antigravity still starts configured servers and exposes their tools to every agent. CLI allow rules and always-proceed can bypass these switches."),
