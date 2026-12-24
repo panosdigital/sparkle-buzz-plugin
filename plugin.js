@@ -238,6 +238,7 @@ class Acp {
     this.events = events;
     this.calls = new Map();
     this.nextId = 0;
+    this.unread = "";
     this.fragments = [];
     this.frameBytes = 0;
   }
@@ -284,6 +285,7 @@ class Acp {
 
   fail(error) {
     this.failure ??= error;
+    this.unread = "";
     this.fragments = [];
     this.frameBytes = 0;
     for (const call of this.calls.values()) call.reject(error);
@@ -292,10 +294,11 @@ class Acp {
   }
 
   receive(data) {
-    let start = 0;
-    while (!this.failure && start < data.length) {
-      const newline = data.indexOf("\n", start);
-      const fragment = data.slice(start, newline < 0 ? data.length : newline);
+    if (this.failure) return;
+    this.unread += data;
+    while (this.unread) {
+      const newline = this.unread.indexOf("\n");
+      const fragment = newline < 0 ? this.unread : this.unread.slice(0, newline);
       // The host delivers complete UTF-8 characters. Avoid encoding a second copy of base64.
       const bytes = /\P{ASCII}/u.test(fragment) ? utf8.encode(fragment).length : fragment.length;
       if (this.frameBytes + bytes > ACP_FRAME_BYTES) {
@@ -305,8 +308,11 @@ class Acp {
       if (newline < 0) {
         this.fragments.push(fragment);
         this.frameBytes += bytes;
+        this.unread = "";
         return;
       }
+      // Buzz catches handler exceptions. Resume with the next frame on the next read.
+      this.unread = this.unread.slice(newline + 1);
       let line = fragment;
       if (this.fragments.length) {
         this.fragments.push(fragment);
@@ -314,7 +320,6 @@ class Acp {
         this.fragments = [];
         this.frameBytes = 0;
       }
-      start = newline + 1;
       line = line.trim();
       if (!line) continue;
       let message;

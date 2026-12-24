@@ -31,6 +31,23 @@ test("ACP stdout accepts a chunked 5 MiB update and continues in the same chunk"
   assert.deepEqual(seen, [5 * mib, 2]);
 });
 
+test("ACP resumes a same-chunk prompt response before new stdout after an update throws", async () => {
+  const seen = [];
+  const acp = new Acp({}, { update({ id }) {
+    seen.push([id, acp.promptId]);
+    if (id === "first") throw new Error("update failed");
+  } });
+  acp.process = { write() {} };
+  const prompt = acp.request("session/prompt", {}, new AbortController().signal, 1000);
+  const response = JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } });
+  const chunk = updateLine("first") + "\n" + response + "\n";
+  assert.throws(() => acp.receive(chunk), /update failed/);
+  acp.receive(updateLine("next") + "\n");
+  assert.deepEqual(await prompt, { stopReason: "end_turn" });
+  assert.deepEqual(seen, [["first", 1], ["next", undefined]]);
+  assert.equal(acp.failure, undefined);
+});
+
 test("ACP stdout counts UTF-8 bytes before joining complete or unfinished lines", () => {
   const padding = " ".repeat(mib);
   const line = updateLine("é");
