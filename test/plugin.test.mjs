@@ -1864,6 +1864,43 @@ test("malformed eager and lazy dispatches cannot claim a send step or Activity p
   await turn.done;
 });
 
+for (const native of [true, false]) {
+  test(`${native ? "native" : "fallback"} live Activity ignores rejected posts even without completion output`, async (t) => {
+    const view = native ? nativeActivityView() : activityView();
+    const tools = [{ name: "send", inputSchema: { type: "object", required: ["audience"] } }];
+    const f = fixture(t, { ...view, tools });
+    const steps = [];
+    const turn = await f.start({ step: (tool) => steps.push(tool) });
+    const prompt = await f.waitForPrompt(0);
+    const { name } = f.bridges[0];
+    view.open(sparkleActivity(f), { agent: turn.agent, conversation: { channelId: "test-channel" },
+      initialTranscript: { opening: 1, done() {} } });
+    for (const tool of ["send", "reply_in_subthread"]) {
+      const input = { tool, arguments: { text: "Rejected draft" } };
+      for (const call of [{ name: `mcp_${name}_dispatch`, rawInput: input }, lazyCall(name, "dispatch", input)]) {
+        const toolCallId = tool + call.name;
+        prompt.update({ sessionUpdate: "tool_call", toolCallId, status: "in_progress", ...call });
+        assert.equal((await prompt.request("dispatch", input)).result.isError, true);
+        prompt.update({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+      }
+    }
+    assert.deepEqual(steps, Array(4).fill("tool"));
+    assert.equal(turn.acknowledgedCount, undefined);
+    assert.deepEqual(f.toolCalls, []);
+    if (native) {
+      const { turns } = await view.panel().read(activitySignal());
+      assert.equal(turns[0].items.filter((item) => item.type === "tool").length, 4);
+      assert.equal(turns[0].items.some((item) => item.posted), false);
+    } else {
+      assert.match(view.text(), /Completed/);
+      assert.doesNotMatch(view.text(), /Posted to Buzz|Rejected draft/);
+    }
+    view.close();
+    prompt.finish();
+    await turn.done;
+  });
+}
+
 test("Activity shows successful Buzz posts live and after reload", { timeout: 5000 }, async (t) => {
   const view = activityView();
   const history = [];
@@ -3522,8 +3559,9 @@ test("duplicate ACP option IDs cannot select an approval or rejection", async (t
 });
 
 test("active eager and lazy Buzz endpoints return recoverable payload errors before acknowledging or forwarding", async (t) => {
-  const f = fixture(t);
-  const turn = await f.start();
+  const steps = [];
+  const f = fixture(t, { tools: [{ name: "send", inputSchema: { type: "object", required: ["text"] } }] });
+  const turn = await f.start({ step: (tool) => steps.push(tool) });
   const prompt = await f.waitForPrompt(0);
   const { name } = f.bridges[0];
   const args = { text: "Invalid draft" };
@@ -3537,11 +3575,13 @@ test("active eager and lazy Buzz endpoints return recoverable payload errors bef
     ["dispatch", { tool: "send" }],
     ["dispatch", { tool: "send", arguments: args, final: true }],
     ["dispatch", { tool: "send", arguments: [] }],
+    ["dispatch", { tool: "send", arguments: {} }],
     ["dispatch", { tool: ["send"], arguments: args }],
     ["dispatch", { tool: "linear/send", arguments: args }],
     ["dispatch", { tool: "unknown", arguments: args }],
   ]) {
     for (const call of [{ name: `mcp_${name}_${endpoint}`, rawInput: input }, lazyCall(name, endpoint, input)]) {
+      prompt.update({ sessionUpdate: "tool_call", toolCallId: String(count), status: "in_progress", ...call });
       prompt.ask(call);
       await f.waitForPermissions(++count);
       assert.deepEqual(f.permissions.at(-1), decision("once"));
@@ -3551,8 +3591,10 @@ test("active eager and lazy Buzz endpoints return recoverable payload errors bef
     }
   }
   assert.equal(turn.acknowledgedCount, undefined);
+  assert.deepEqual(steps, Array(count).fill("tool"));
   assert.deepEqual(f.toolCalls, []);
   await prompt.call("send", { text: "Recovered", final: true });
+  assert.equal(turn.acknowledgedCount, 1);
   for (const call of [{ name: `mcp_${name}_dispatch`, rawInput: {} }, lazyCall(name, "lookup", {})]) prompt.ask(call);
   await f.waitForPermissions(count + 2);
   assert.deepEqual(f.permissions.slice(-2), [{ outcome: "cancelled" }, { outcome: "cancelled" }]);

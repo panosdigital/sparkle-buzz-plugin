@@ -579,10 +579,17 @@ function dispatcherTarget(route) {
   return { server, endpoint, tool: input.tool, args: input.arguments };
 }
 
-function buzzActivityTarget(route, bridgeName) {
+function buzzActivityTarget(route, bridgeName, bridgeTools) {
   if (!route || !BUZZ_SERVER_NAME.test(route.server) || (bridgeName && route.server !== bridgeName)) return;
   const { endpoint, input } = route;
-  if (endpoint === DISPATCH) return dispatcherTarget(route);
+  if (endpoint === DISPATCH) {
+    const target = dispatcherTarget(route);
+    // Replay has no historical catalog. Live labels must match the advertised schema.
+    if (!bridgeTools || !target) return target;
+    const advertised = bridgeTools.get(target.tool);
+    if (advertised && !advertised.validate(target.args, "arguments")) return target;
+    return;
+  }
   // Lookup describes a schema. Older transcripts also contain direct calls.
   if (BUZZ_TOOL_NAME.test(endpoint)) return { tool: endpoint, args: input };
 }
@@ -1032,7 +1039,7 @@ class Transcript {
     this.continuingReply = false;
   }
 
-  record(update, bridgeName) {
+  record(update, bridgeName, liveTarget) {
     const { items, clipped } = this.view;
     const kind = update?.sessionUpdate;
     if (kind === "user_message_chunk") {
@@ -1061,7 +1068,7 @@ class Transcript {
       if (!previous) this.continuingReply = false;
       // Keep tool labels and status, plus the body of a successful Buzz post.
       const route = mcpRoute(update);
-      const target = buzzActivityTarget(route, bridgeName);
+      const target = bridgeName ? liveTarget : buzzActivityTarget(route);
       // Follow-up frames may repeat the outer name without the arguments.
       const wrapped = route?.endpoint === DISPATCH || update.name === "call_mcp_tool";
       const toolName = target?.tool ?? (wrapped && previous?.name ? previous.name : update.name);
@@ -1390,7 +1397,7 @@ class NativeTranscript {
     return this.history;
   }
 
-  record(update, bridgeName) {
+  record(update, bridgeName, liveTarget) {
     const kind = update?.sessionUpdate;
     const at = activityTime(update?._meta?.timestamp ?? update?.timestamp);
     const text = update?.content?.type === "text" ? activityString(update.content.text) : "";
@@ -1433,7 +1440,7 @@ class NativeTranscript {
       return this.put(item);
     }
     this.lastChunk = undefined;
-    if (tool) return this.recordTool(update, bridgeName, at);
+    if (tool) return this.recordTool(update, bridgeName, at, liveTarget);
     const base = { id: `${this.turn.turnId}:${++this.itemNumber}`, at };
     return this.put(plan ? { ...base, type: "plan", entries: update.entries.slice(0, ACTIVITY_ITEMS)
       .filter((entry) => typeof entry?.content === "string")
@@ -1441,7 +1448,7 @@ class NativeTranscript {
       : { ...base, type: "status", text: notice.slice(0, ACTIVITY_TEXT) });
   }
 
-  recordTool(update, bridgeName, when) {
+  recordTool(update, bridgeName, when, liveTarget) {
     const { toolCallId } = update;
     const id = `${this.turn.turnId}:tool:${toolCallId}`;
     const index = this.turn.items.findIndex((item) => item.id === id);
@@ -1450,7 +1457,7 @@ class NativeTranscript {
       status: "", input: "", output: "", diffs: [], paths: [], truncated: false };
     const status = TOOL_STATUSES.has(update.status) ? update.status : state.status;
     const terminal = ["completed", "failed", "cancelled"].includes(status);
-    const buzz = buzzActivityTarget(mcpRoute(update), bridgeName);
+    const buzz = bridgeName ? liveTarget : buzzActivityTarget(mcpRoute(update));
     const name = activityString(update.name);
     const title = buzz?.tool || state.title || name || activityString(update.title);
     const paths = [...new Set([...state.paths, ...(Array.isArray(update.locations)
@@ -2644,7 +2651,9 @@ class Runtime {
         },
         update: (update, current) => {
           if (stopSignal.aborted) return;
-          if (current.transcript?.record(update, accepting ? current.name : undefined) && !this.nativeActivity) {
+          const route = accepting && mcpRoute(update);
+          const target = buzzActivityTarget(route, current.name, bridgeTools);
+          if (current.transcript?.record(update, accepting ? current.name : undefined, target) && !this.nativeActivity) {
             this.activityChanged();
           }
           if (!accepting) return;
@@ -2653,12 +2662,11 @@ class Runtime {
             markSeen();
             replyText = (replyText + update.content.text).slice(-TEXT_LIMIT);
           } else if (update?.sessionUpdate === "tool_call") {
-            markSeen();
+            // The bridge acknowledges its own requests only after payload validation.
+            if (route?.server !== current.name || !bridgeValidators.has(route.endpoint)) markSeen();
             replyText = "";
             if (BACKGROUND_TOOLS.has(update.name)) background = true;
-            const target = dispatcherTarget(mcpRoute(update));
-            const buzz = target?.endpoint === DISPATCH && target.server === current.name && bridgeTools.has(target.tool);
-            delivery.step?.(buzz ? target.tool : update.kind || "tool");
+            delivery.step?.(target?.endpoint === DISPATCH ? target.tool : update.kind || "tool");
           } else if (update?.sessionUpdate === "agent_thought_chunk") markSeen();
         },
       };
