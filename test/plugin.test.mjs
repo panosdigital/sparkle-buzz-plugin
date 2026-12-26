@@ -1843,6 +1843,27 @@ function lazyCall(ServerName, ToolName, Arguments) {
   return { name: "call_mcp_tool", rawInput: { ServerName, ToolName, Arguments } };
 }
 
+test("malformed eager and lazy dispatches cannot claim a send step or Activity post", async (t) => {
+  const view = activityView();
+  const f = fixture(t, { react: view.react });
+  const steps = [];
+  const turn = await f.start({ step: (tool) => steps.push(tool) });
+  const prompt = await f.waitForPrompt(0);
+  const { name } = f.bridges[0];
+  view.open(sparkleActivity(f), { agent: turn.agent, conversation: { channelId: "test-channel" } });
+  const input = { tool: "send", arguments: { text: "Malformed draft" }, final: true };
+  for (const call of [{ name: `mcp_${name}_dispatch`, rawInput: input }, lazyCall(name, "dispatch", input)]) {
+    prompt.update({ sessionUpdate: "tool_call", toolCallId: call.name, status: "in_progress", ...call });
+    prompt.update({ sessionUpdate: "tool_call_update", toolCallId: call.name, status: "completed" });
+  }
+  assert.deepEqual(steps, ["tool", "tool"]);
+  assert.match(view.text(), /Completed/);
+  assert.doesNotMatch(view.text(), /Posted to Buzz|Malformed draft/);
+  view.close();
+  prompt.finish();
+  await turn.done;
+});
+
 test("Activity shows successful Buzz posts live and after reload", { timeout: 5000 }, async (t) => {
   const view = activityView();
   const history = [];
@@ -2896,6 +2917,13 @@ test("local read restrictions and unsupported approval modes disable scoped read
   const f = readFixture(t, { files });
   const profiles = [
     [{ permissions: { allow: ["mcp(fixture/read)"], ask: ["command(*)"] } }, "once"],
+    ...[true, false, "true", 1, null, {}, []].map((v2Migrated) => [
+      { permissions: { allow: ["mcp(fixture/read)"], v2Migrated } }, typeof v2Migrated === "boolean" ? "once" : "deny",
+    ]),
+    [{ permissions: { v2Migrated: true, extra: true } }, "deny"],
+    [{ permissions: { v2Migrated: true, deny: ["read_file(*)"] } }, "deny"],
+    [{ permissions: { v2Migrated: true, allow: "command(*)" } }, "deny"],
+    [{ permissions: { v2Migrated: true, deny: {} } }, "deny"],
     [{ permissions: { ask: ["read_file(*)"] } }, "deny"],
     [{ permissions: { deny: ["read_file(/fixture)"] } }, "deny"],
     [{ permissions: { deny: ["future_rule(*)"] } }, "deny"],
@@ -3493,6 +3521,46 @@ test("duplicate ACP option IDs cannot select an approval or rejection", async (t
   ]);
 });
 
+test("active eager and lazy Buzz endpoints return recoverable payload errors before acknowledging or forwarding", async (t) => {
+  const f = fixture(t);
+  const turn = await f.start();
+  const prompt = await f.waitForPrompt(0);
+  const { name } = f.bridges[0];
+  const args = { text: "Invalid draft" };
+  let count = 0;
+  for (const [endpoint, input] of [
+    ["lookup", { name: "send" }],
+    ["lookup", { tool: "send", arguments: args }],
+    ["lookup", { tool: "unknown" }],
+    ["dispatch", {}],
+    ["dispatch", { name: "send", arguments: args }],
+    ["dispatch", { tool: "send" }],
+    ["dispatch", { tool: "send", arguments: args, final: true }],
+    ["dispatch", { tool: "send", arguments: [] }],
+    ["dispatch", { tool: ["send"], arguments: args }],
+    ["dispatch", { tool: "linear/send", arguments: args }],
+    ["dispatch", { tool: "unknown", arguments: args }],
+  ]) {
+    for (const call of [{ name: `mcp_${name}_${endpoint}`, rawInput: input }, lazyCall(name, endpoint, input)]) {
+      prompt.ask(call);
+      await f.waitForPermissions(++count);
+      assert.deepEqual(f.permissions.at(-1), decision("once"));
+      const { result } = await prompt.request(endpoint, input);
+      assert.equal(result.isError, true);
+      assert.match(result.content[0].text, /^Buzz tool validation failed:/);
+    }
+  }
+  assert.equal(turn.acknowledgedCount, undefined);
+  assert.deepEqual(f.toolCalls, []);
+  await prompt.call("send", { text: "Recovered", final: true });
+  for (const call of [{ name: `mcp_${name}_dispatch`, rawInput: {} }, lazyCall(name, "lookup", {})]) prompt.ask(call);
+  await f.waitForPermissions(count + 2);
+  assert.deepEqual(f.permissions.slice(-2), [{ outcome: "cancelled" }, { outcome: "cancelled" }]);
+  prompt.finish();
+  await turn.done;
+  assert.deepEqual(f.replies, [{ via: "mcp", text: "Recovered" }]);
+});
+
 test("only approves one-time requests for this turn's Buzz MCP bridge", { timeout: 5000 }, async (t) => {
   const f = fixture(t);
   const turn = await f.start();
@@ -3500,27 +3568,27 @@ test("only approves one-time requests for this turn's Buzz MCP bridge", { timeou
   const { name } = f.bridges[0];
   const rawInput = { tool: "send", arguments: { text: "Hi" } };
   const call = { name: `mcp_${name}_dispatch`, rawInput };
-  for (const invalid of [
+  const invalid = [
     "call_mcp_tool",
     `mcp_${name}_send`,
-    call.name,
+    { ...call, name: `mcp_${name}_old_dispatch` },
     { ...call, name: `mcp_${name}_dispatch_extra` },
     { ...call, name: "mcp_linear_dispatch" },
     { name: "mcp_linear_send" },
     { name: "call_mcp_tool", rawInput: { ServerName: "linear", ToolName: "send" } },
-    { ...call, rawInput: { ...rawInput, tool: "send_lookalike" } },
-    { ...call, rawInput: { tool: "linear/send", arguments: {} } },
+    { ...call, rawInput: { ...rawInput, toolSummary: 1 } },
+    { ...call, rawInput: [] },
     { ...call, args: { ...rawInput, tool: "search" } },
-    { name: `mcp_${name}_lookup`, rawInput: { tool: "not_listed" } },
     { ...call, name: { toString: "send" } },
-  ]) remote.ask(invalid);
+  ];
+  for (const bad of invalid) remote.ask(bad);
   remote.ask(call, "another-session");
   remote.ask({ ...call, args: rawInput });
   remote.ask({ name: `mcp_${name}_lookup`, args: { tool: "send" } });
   remote.finish();
   await assert.rejects(turn.done, { message: permissionNotice });
   assert.deepEqual(f.permissions, [
-    ...Array.from({ length: 12 }, () => ({ outcome: "selected", optionId: "deny" })),
+    ...invalid.map(() => decision("deny")),
     { outcome: "cancelled" }, { outcome: "selected", optionId: "once" }, { outcome: "selected", optionId: "once" },
   ]);
   const resumed = await f.start();
@@ -3535,7 +3603,7 @@ test("only approves one-time requests for this turn's Buzz MCP bridge", { timeou
   ]);
 });
 
-test("lazy Buzz calls require an unambiguous active bridge, endpoint, operation and one-time grant", async (t) => {
+test("lazy Buzz calls require an unambiguous active bridge, endpoint and one-time grant", async (t) => {
   const f = fixture(t, { append: true });
   const turn = await f.start();
   const prompt = await f.waitForPrompt(0);
@@ -3554,13 +3622,6 @@ test("lazy Buzz calls require an unambiguous active bridge, endpoint, operation 
     lazyCall("buzz_0000000000000000", "dispatch", input),
     lazyCall(name, "send", input.arguments),
     lazyCall(name, "dispatch_extra", input),
-    lazyCall(name, "lookup", input),
-    lazyCall(name, "lookup", { tool: "unknown" }),
-    lazyCall(name, "dispatch", { ...input, tool: "send_extra" }),
-    lazyCall(name, "dispatch", { ...input, final: true }),
-    lazyCall(name, "dispatch", { tool: "send" }),
-    lazyCall(name, "dispatch", { ...input, arguments: [] }),
-    lazyCall(name, "dispatch", { ...input, tool: ["send"] }),
     lazyCall(name, "dispatch", JSON.stringify(input)),
     lazyCall(name, "dispatch", null),
     { ...call, rawInput: { ...call.rawInput, Extra: true } },
@@ -3571,7 +3632,6 @@ test("lazy Buzz calls require an unambiguous active bridge, endpoint, operation 
     { ...call, args: { ...call.rawInput, Arguments: { ...input, tool: "search" } } },
     { ...call, args: { ...call.rawInput, Arguments: { ...input, arguments: { text: "Hi", final: false } } } },
     { ...eager, args: { ...input, arguments: { text: "Changed" } } },
-    { ...eager, rawInput: { tool: "send" } },
   ];
   for (const bad of invalid) prompt.ask(bad);
   const deny = { kind: "reject_once", optionId: "deny" };

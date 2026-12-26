@@ -645,12 +645,12 @@ function permissionChoice(options, kind) {
     option.optionId && counts.get(option.optionId) === 1);
 }
 
-function sessionPermission(request, sessionId, running, bridgeName, bridgeTools, externalTools, allowShellCommands, onDecline, scopedRead, inherited) {
+function sessionPermission(request, sessionId, running, bridgeName, externalTools, allowShellCommands, onDecline, scopedRead, inherited) {
   if (running && sessionId && request?.sessionId === sessionId && Array.isArray(request.options)) {
     const call = request.toolCall;
     const route = mcpRoute(call);
-    const target = dispatcherTarget(route);
-    const buzz = target && target.server === bridgeName && bridgeTools?.has(target.tool);
+    // ACP denial ends the turn. Let the active bridge return recoverable payload errors.
+    const buzz = route && route.server === bridgeName && bridgeValidators.has(route.endpoint);
     const external = route && externalTools?.get(route.server)?.has(route.endpoint);
     const identified = typeof call?.toolCallId === "string" && call.toolCallId;
     const shell = allowShellCommands && identified && ordinaryShellCall(call);
@@ -677,12 +677,14 @@ function scopedReadsAllowed(settings) {
   const { permissions } = settings;
   if (permissions === undefined) return true;
   if (!record(permissions)) return false;
-  return Object.entries(permissions).every(([key, rules]) =>
-    ["allow", "deny", "ask"].includes(key) && Array.isArray(rules) && rules.every((rule) => {
+  return Object.entries(permissions).every(([key, rules]) => {
+    if (key === "v2Migrated") return typeof rules === "boolean";
+    return ["allow", "deny", "ask"].includes(key) && Array.isArray(rules) && rules.every((rule) => {
       if (typeof rule !== "string") return false;
       const action = /^(read_file|write_file|read_url|execute_url|download_url|command|unsandboxed|mcp)\([^\r\n]+\)$/.exec(rule.trim())?.[1];
       return action && (key === "allow" || action !== "read_file");
-    }));
+    });
+  });
 }
 
 function absoluteReadPath(value) {
@@ -2625,7 +2627,7 @@ class Runtime {
         },
         permission: (request, current, reply) => {
           const decide = (scopedRead) => sessionPermission(
-            request, current.id, acceptsTools(current), current.name, bridgeTools,
+            request, current.id, acceptsTools(current), current.name,
             CLIENT_APPROVAL_MODES.has(current.approvalMode) ? current.external.tools : undefined,
             CLIENT_APPROVAL_MODES.has(current.approvalMode) && allowShellCommands, () => { permissionDeclined = true; },
             scopedRead, CLIENT_APPROVAL_MODES.has(current.approvalMode) && inherited,

@@ -244,9 +244,9 @@ const server = createServer(async (req, res) => {
       } else if (turn === 'lazy-denied-fixture-turn') {
         assert.ok(names.includes('call_mcp_tool'));
         part = functionCall('call_mcp_tool', { ServerName: 'linear', ToolName: 'send', Arguments: {} });
-      } else if (turn === 'unknown-denied-fixture-turn') {
+      } else if (turn === 'endpoint-denied-fixture-turn') {
         assert.ok(alias);
-        part = buzzCall('not_in_buzz_catalog', {});
+        part = mcpCall(names, alias, 'send', {});
       } else {
         assert.ok(external, 'the exact-grant external server was offered');
         part = mcpCall(names, external, 'other_read', {});
@@ -279,6 +279,7 @@ const server = createServer(async (req, res) => {
         const { endpoint, tool, args, expected } = next;
         workload.expected = expected;
         if (endpoint === 'external') part = mcpCall(names, external, 'fixture_read', {});
+        else if (endpoint === 'dispatch') part = mcpCall(names, alias, endpoint, args);
         else if (endpoint === 'builtin') {
           assert.ok(names.includes(tool));
           part = functionCall(tool, args);
@@ -336,7 +337,7 @@ try {
   const settings = JSON.stringify({
     modelProvider: 'gemini',
     toolPermission: 'request-review',
-    permissions: { allow: ['mcp(external/fixture_read)'] },
+    permissions: { allow: ['mcp(external/fixture_read)'], v2Migrated: true },
   });
   await writeFile(join(appData, 'settings.json'), settings);
   const hooks = JSON.stringify({
@@ -366,6 +367,7 @@ try {
   const sessionStarts = new Map();
   let spec;
   let bridgeNumber = 0;
+  const kitCalls = [];
   const active = new Set();
   const executable = process.env.AGY_SMOKE_BIN || 'agy';
   const version = execFileSync(executable, ['--version'], {
@@ -398,6 +400,7 @@ try {
       turnPrompt: async ({ text, cursor }, _conversation, { cursor: saved }) => ({ text: `${text}\nStored Buzz cursor ${saved ?? 'none'}`, cursor, restore() {} }),
       standalonePrompt: (agent, text) => `Scope: standalone\nAgent: ${agent.key}\n\n${text}`,
       tools: (_agent, conversation) => async (message) => {
+        if (message.method === 'tools/call') kitCalls.push(message.params.name);
         if (message.method === 'tools/call' && message.params.name === 'media_get' &&
             message.params.arguments.url === attachmentUrl) {
           const body = 'Text from an admitted Buzz download.\n';
@@ -572,8 +575,8 @@ try {
               if (buzz) permissions.push({ name, server: buzz[1], tool: toolCall.rawInput.tool, kind });
               if (name === 'call_mcp_tool') {
                 const { ServerName: server, ToolName: endpoint, Arguments: input } = toolCall.rawInput;
-                const tool = /^buzz_[a-f0-9]{16}$/.test(server) ? input.tool : endpoint;
-                permissions.push({ name, server, tool, kind });
+                if (/^buzz_[a-f0-9]{16}$/.test(server)) permissions.push({ name, server, endpoint, tool: input.tool, kind });
+                else permissions.push({ name, server, tool: endpoint, kind });
               }
             }
             return write(text);
@@ -638,9 +641,12 @@ try {
     for (const turn of [first, resumed]) {
       const isResumed = turn === resumed;
       const existing = firstWorker && buzzBridges.get(firstWorker.bridge);
+      const kitStart = kitCalls.length;
       const counts = { lookups: existing?.lookups.length ?? 0, calls: existing?.calls.length ?? 0, errors: existing?.errors.length ?? 0 };
       const queue = [
         ...(external ? [{ endpoint: 'external', expected: /fixture fact/ }] : []),
+        { endpoint: 'dispatch', args: { name: 'send', arguments: { text: 'Invalid call' } }, expected: /Buzz tool validation failed/ },
+        { tool: 'not_in_buzz_catalog', args: {}, expected: /Buzz tool validation failed: tool was not advertised/ },
         { tool: 'channel_create', args: {}, expected: /Buzz tool validation failed: arguments.name is required/ },
         ...catalogCalls.flatMap(({ name, arguments: args }) => [
           { endpoint: 'lookup', tool: name, expected: /inputSchema/ },
@@ -668,8 +674,10 @@ try {
       const bridge = buzzBridges.get(worker.bridge);
       assert.equal(bridge.lists, 1);
       assert.deepEqual(bridge.lookups.slice(counts.lookups), catalogCalls.map(({ name }) => name));
-      assert.deepEqual(bridge.errors.slice(counts.errors), ['channel_create']);
-      assert.deepEqual(bridge.calls.slice(counts.calls), isResumed ? catalogCalls : [...catalogCalls, final]);
+      assert.deepEqual(bridge.errors.slice(counts.errors), [undefined, 'not_in_buzz_catalog', 'channel_create']);
+      const expectedCalls = isResumed ? catalogCalls : [...catalogCalls, final];
+      assert.deepEqual(bridge.calls.slice(counts.calls), expectedCalls);
+      assert.deepEqual(kitCalls.slice(kitStart), expectedCalls.map(({ name }) => name));
       assert.ok(run.steps.has('channel_create') && run.steps.has('watch_add'), 'Buzz steps use the dispatched tool names');
       assert.equal(queue.length, 0);
       console.log(`${count} skills · ${isResumed ? 'resumed' : 'first'} turn · ${bridge.lookups.length - counts.lookups} schema lookups and ${catalogCalls.length} validated calls · malformed channel rejected · global hook ran`);
@@ -695,7 +703,7 @@ try {
   }
   const blockedAgent = { key: 'blocked-fixture-agent' };
   let deniedWorker;
-  for (const target of ['first', 'second', 'unknown', 'lazy']) {
+  for (const target of ['first', 'second', 'endpoint', 'lazy']) {
     const run = await start(`${target}-denied-fixture-turn`, {}, { turnAgent: blockedAgent });
     await assert.rejects(withinDeadline(run.done), { message: permissionNotice });
     assert.deepEqual(published.pop(), { via: 'error', text: permissionNotice });
@@ -805,11 +813,10 @@ try {
     { name: 'call_mcp_tool', server: 'linear', tool: 'send', kind: 'reject_once' },
   ]);
   const buzzPermissions = permissions.filter(({ server }) => /^buzz_[a-f0-9]{16}$/.test(server));
-  const unknown = buzzPermissions.filter(({ tool }) => tool === 'not_in_buzz_catalog');
-  assert.equal(unknown.length, 1);
-  assert.equal(unknown[0].kind, 'reject_once');
-  const approved = buzzPermissions.filter(({ tool }) => tool !== 'not_in_buzz_catalog');
-  assert.equal(approved.length, 4 * (buzzTools.length * 2 + 1) + 4);
+  const deniedBuzz = buzzPermissions.filter(({ kind }) => kind === 'reject_once');
+  assert.deepEqual(deniedBuzz.map(({ endpoint }) => endpoint), ['send']);
+  const approved = buzzPermissions.filter(({ kind }) => kind !== 'reject_once');
+  assert.equal(approved.length, 4 * (buzzTools.length * 2 + 3) + 4);
   assert.ok(approved.every(({ kind }) => kind === 'allow_once'));
   assert.equal(new Set(approved.map(({ server }) => server)).size, 4);
   console.log(`Approved via call_mcp_tool · ${approved.filter(({ name }) => name === 'call_mcp_tool').length} Buzz calls · ${externalPermissions.filter(({ name, kind }) => name === 'call_mcp_tool' && kind === 'allow_once').length} external calls`);
@@ -878,7 +885,7 @@ try {
   assert.equal(await readFile(join(appData, 'settings.json'), 'utf8'), settings);
   assert.equal(await readFile(hookConfig, 'utf8'), hooks);
   console.log(`Antigravity CLI started turns with ${saved.model}/${saved.effort}, then ${override.model}/${override.effort} for the override, then ${saved.model}/${saved.effort} again. Buzz and external MCP calls, resumption, Stop, and explicit standalone reporting passed.`);
-  console.log('Both final Buzz message operations completed. ACP denied the unknown Buzz operation, ungranted external read, and linear/send.');
+  console.log('Invalid Buzz calls recovered before valid calls. ACP denied direct send, ungranted external read, and linear/send.');
 
   const usageAgent = { key: 'a'.repeat(64), pubkey: 'a'.repeat(64) };
   const usageModel = catalog.models.find(({ id }) => id === 'gemini-3.1-pro') ?? savedModel;
